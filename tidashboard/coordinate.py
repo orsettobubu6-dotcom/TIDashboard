@@ -47,7 +47,7 @@ OFFSET_NORD = 1000000.0
 WGS84_LON = (5.5, 11.0)
 WGS84_LAT = (45.5, 48.0)
 
-# Separatori ammessi fra i due numeri: virgola, punto e virgola, barra o
+# Separator ammessi fra i due numeri: virgola, punto e virgola, barra o
 # spazi. Il punto NON e' un separatore: e' il segno decimale.
 _SEPARATORE = re.compile(r"[;,/\s]+")
 # Gli apostrofi delle migliaia svizzere (2'718'000). SOLO GLI APOSTROFI. Prima questa classe conteneva anche lo spazio
@@ -124,8 +124,12 @@ def _numeri(testo):
         [p for p in _SEPARATORE.split(pulito.strip()) if p])
     if len(pezzi) != 2:
         return None
+    # La virgola e' un separatore di COPPIA (sta in _SEPARATORE), quindi non
+    # puo' arrivare qui dentro: di conseguenza la virgola DECIMALE non e'
+    # accettata ("45,87 8,98" viene rifiutato). Scelta voluta: un separatore
+    # non puo' fare anche da segno decimale senza indovinare.
     try:
-        return float(pezzi[0].replace(",", ".")), float(pezzi[1].replace(",", "."))
+        return float(pezzi[0]), float(pezzi[1])
     except ValueError:
         return None
 

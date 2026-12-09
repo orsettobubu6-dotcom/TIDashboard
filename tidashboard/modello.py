@@ -23,6 +23,11 @@ import os
 import re
 import sqlite3
 
+try:
+    from .sqlite_uri import uri_sola_lettura
+except ImportError:
+    from sqlite_uri import uri_sola_lettura
+
 MODELLO_ATTESO = "MD01MUTI7MN95"
 
 # Il modello federale, citato per nome: quando compare, il messaggio puo' dire
@@ -72,8 +77,7 @@ def modelli_di_gpkg(percorso):
     try:
         # Sola lettura e senza creare il file: aprire in scrittura un
         # GeoPackage che QGIS sta gia' usando lo bloccherebbe.
-        con = sqlite3.connect("file:%s?mode=ro" % percorso.replace("?", "%3f"),
-                              uri=True)
+        con = sqlite3.connect(uri_sola_lettura(percorso), uri=True)
     except sqlite3.Error:
         return []
     try:
@@ -184,14 +188,24 @@ def spiega(esito, modello, cosa="il file"):
     if esito == NON_TROVATO:
         return ("In %s non si trova la dichiarazione del modello: non posso "
                 "verificare che sia %s." % (cosa, MODELLO_ATTESO))
+    if esito == NON_LEGGIBILE:
+        # Mai "": chi chiama interpreta il messaggio vuoto come "tutto a
+        # posto" e farebbe partire un'importazione destinata a fallire
+        # dentro Java con un errore criptico.
+        return ("Non riesco a leggere %s: il file non si apre (permessi "
+                "insufficienti, percorso sparito o file danneggiato). "
+                "Controlla il percorso e riprova." % cosa)
     return ""
 
 
 def e_bloccante(esito):
-    """Un modello DIVERSO ferma il lavoro; un modello che non si trova no.
+    """DIVERSO e NON_LEGGIBILE fermano il lavoro; NON_TROVATO no.
 
-    Il primo e' un fatto letto nel file, e proseguire vorrebbe dire far girare
-    per minuti un'importazione che non puo' che fallire. Il secondo e'
-    un'incertezza nostra - un'intestazione insolita, un file troncato in testa -
-    e bloccare su un dubbio toglierebbe all'utente una decisione che e' sua."""
-    return esito == DIVERSO
+    I primi due sono FATTI letti nel file: il modello e' un altro, oppure il
+    file non si apre proprio - e in entrambi i casi l'importazione non puo'
+    riuscire: fermarla qui costa un messaggio chiaro, lasciarla partire
+    costa minuti di Java e un errore criptico. NON_TROVATO e' invece
+    un'incertezza nostra - un'intestazione insolita, un file troncato in
+    testa - e bloccare su un dubbio toglierebbe all'utente una decisione
+    che e' sua."""
+    return esito in (DIVERSO, NON_LEGGIBILE)
