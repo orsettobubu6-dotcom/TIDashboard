@@ -47,7 +47,7 @@ OFFSET_NORD = 1000000.0
 WGS84_LON = (5.5, 11.0)
 WGS84_LAT = (45.5, 48.0)
 
-# Separator ammessi fra i due numeri: virgola, punto e virgola, barra o
+# Separatori ammessi fra i due numeri: virgola, punto e virgola, barra o
 # spazi. Il punto NON e' un separatore: e' il segno decimale.
 _SEPARATORE = re.compile(r"[;,/\s]+")
 # Gli apostrofi delle migliaia svizzere (2'718'000). SOLO GLI APOSTROFI. Prima questa classe conteneva anche lo spazio
