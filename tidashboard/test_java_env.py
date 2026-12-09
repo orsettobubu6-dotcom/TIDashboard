@@ -1,300 +1,189 @@
-# Test della ricerca di Java.
-#
-# NIENTE JAVA VERO, NIENTE DISCO: l'albero delle cartelle e l'esito di
-# 'java -version' sono finti e iniettati. Un test che cercasse il Java della
-# macchina direbbe cose diverse su ogni computer - e soprattutto passerebbe
-# per il motivo sbagliato su quello di chi lo scrive.
-#
-# Eseguire con un Python qualunque (non serve QGIS):
-#   python test_java_env.py
+# Prove per java_env: dove sta il java giusto (F6, F8, F9) e quanta
+# memoria diamo a ili2gpkg (F10).
+
 import os
-import sys
-import unittest
+import stat
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from tidashboard import java_env as J
+from tidashboard import java_env
 
 
-class _Risposta(object):
-    """Il minimo che sonda_versione legge da subprocess.run."""
+class TestRigaJavaHome:
 
-    def __init__(self, stdout="", stderr=""):
-        self.stdout = stdout
-        self.stderr = stderr
+    def test_riga_valida(self):
+        assert java_env._riga_java_home('JAVA_HOME=/usr/lib/jvm/java-17') == '/usr/lib/jvm/java-17'
 
+    def test_riga_con_apici_e_spazi(self):
+        assert java_env._riga_java_home("  JAVA_HOME = ' /opt/jdk 21 '  ") == '/opt/jdk 21'
 
-def _albero(percorsi):
-    """Un finto filesystem: da un elenco di file costruisce le tre funzioni
-    che elenca_candidati usa (isfile, isdir, walk).
+    def test_riga_senza_valore(self):
+        assert java_env._riga_java_home('JAVA_HOME=') is None
 
-    IL WALKER RISPETTA LA POTATURA. os.walk permette al chiamante di svuotare
-    la lista 'dirs' per non scendere oltre, ed e' esattamente cio' che fa la
-    scansione dei vendor - e' la correzione che ha smesso di congelare la
-    finestra di QGIS per secondi. Un finto walker che ignorasse quella
-    mutazione farebbe passare il test anche con la potatura rotta, cioe'
-    proverebbe il contrario di quello che dichiara.
-    """
-    file_set = {os.path.normpath(p) for p in percorsi}
-    cartelle = set()
-    for p in file_set:
-        d = os.path.dirname(p)
-        while d and d not in cartelle:
-            cartelle.add(d)
-            padre = os.path.dirname(d)
-            if padre == d:
-                break
-            d = padre
-
-    def esiste_file(p):
-        return os.path.normpath(p) in file_set
-
-    def esiste_dir(p):
-        return os.path.normpath(p) in cartelle
-
-    def figli_di(d):
-        return sorted({os.path.basename(x) for x in cartelle
-                       if os.path.dirname(x) == d})
-
-    def file_di(d):
-        return sorted(os.path.basename(x) for x in file_set
-                      if os.path.dirname(x) == d)
-
-    def cammina(base):
-        base = os.path.normpath(base)
-        if base not in cartelle:
-            return
-        da_fare = [base]
-        while da_fare:
-            d = da_fare.pop(0)
-            dirs = figli_di(d)
-            yield d, dirs, file_di(d)
-            # dirs puo' essere stata svuotata o filtrata dal chiamante: si
-            # scende SOLO in quello che ci ha lasciato.
-            da_fare = [os.path.join(d, x) for x in dirs] + da_fare
-
-    return esiste_file, esiste_dir, cammina
+    def test_riga_che_non_c_entra(self):
+        assert java_env._riga_java_home('JAVAHOME=/tmp') is None
+        assert java_env._riga_java_home('MAVEN_HOME=/opt/maven') is None
+        assert java_env._riga_java_home('JAVA_HOME_=/x') is None
 
 
-def _p(*pezzi):
-    """Un percorso nella forma del sistema su cui gira il test: le assert
-    non devono dipendere dal separatore."""
-    return os.path.normpath(os.path.join(*pezzi))
+class TestLeggiJavaHomeDaFile:
+
+    def test_file_con_piu_righe_prende_la_prima_valida(self, tmp_path):
+        f = tmp_path / 'env'
+        f.write_text('# commento\n\nJAVA_HOME =\nJAVA_HOME=/primo\nJAVA_HOME=/secondo\n')
+        assert java_env._leggi_java_home_da_file(str(f)) == '/primo'
+
+    def test_file_assente_o_illeggibile(self, tmp_path):
+        assert java_env._leggi_java_home_da_file(str(tmp_path / 'nonciste')) is None
 
 
-class TestParseVersione(unittest.TestCase):
-    def test_stile_vecchio_e_java_8_non_java_1(self):
-        """'1.8.0_401' e' Java 8: leggere "1" darebbe una versione piu' bassa
-        di qualunque altra e farebbe scartare un JRE perfettamente valido."""
-        self.assertEqual(J.parse_versione('java version "1.8.0_401"'), (8, 0))
-        self.assertEqual(J.parse_versione('java version "1.7.0_80"'), (7, 0))
+class TestJavaHomeDaShell:
 
-    def test_stile_nuovo(self):
-        self.assertEqual(J.parse_versione('openjdk version "17.0.9" 2023'), (17, 0))
-        self.assertEqual(J.parse_versione('openjdk version "21" 2023-09-19'), (21, 0))
-        self.assertEqual(J.parse_versione('openjdk version "11.0.21"'), (11, 0))
+    def test_legge_i_file_che_esistono(self, tmp_path, monkeypatch):
+        profilo = tmp_path / '.profilo'
+        profilo.write_text('export PATH=/bin\nJAVA_HOME=/opt/java17\n')
+        monkeypatch.setattr(java_env, '_FILE_SHELL', [str(tmp_path / 'manca'), str(profilo)])
+        assert java_env._java_home_da_shell() == '/opt/java17'
 
-    def test_output_che_non_dice_niente(self):
-        self.assertIsNone(J.parse_versione(""))
-        self.assertIsNone(J.parse_versione(None))
-        self.assertIsNone(J.parse_versione("non sono java"))
-        self.assertIsNone(J.parse_versione('version senza virgolette 17'))
-
-    def test_ordinamento_fra_versioni(self):
-        """E' l'unico uso che se ne fa: scegliere la piu' alta."""
-        self.assertGreater(J.parse_versione('version "21"'),
-                           J.parse_versione('version "1.8.0_401"'))
-        self.assertGreater(J.parse_versione('version "17.0.9"'),
-                           J.parse_versione('version "11.0.21"'))
+    def test_senza_file_utili_torna_none(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(java_env, '_FILE_SHELL', [str(tmp_path / 'manca')])
+        assert java_env._java_home_da_shell() is None
 
 
-class TestSondaVersione(unittest.TestCase):
-    def test_legge_da_stderr(self):
-        """java -version scrive su STDERR, non su stdout: leggendo solo
-        stdout non si troverebbe mai nessuna versione."""
-        v = J.sonda_versione("/finto/java", esegui=lambda *a, **k: _Risposta(
-            stderr='openjdk version "17.0.9" 2023-10-17'))
-        self.assertEqual(v, (17, 0))
+class TestJavaDaPath:
 
-    def test_eseguibile_che_non_parte(self):
-        righe = []
+    def _fa_eseguibile(self, percorso):
+        percorso.write_text('#!/bin/sh\n')
+        percorso.chmod(percorso.stat().st_mode | stat.S_IXUSR)
 
-        def esplode(*a, **k):
-            raise OSError("non e' un'applicazione win32 valida")
+    def test_trova_il_java_del_path(self, tmp_path, monkeypatch):
+        cartella = tmp_path / 'bin'
+        cartella.mkdir()
+        self._fa_eseguibile(cartella / 'java')
+        monkeypatch.setenv('PATH', str(cartella))
+        assert java_env._java_da_path() == str(cartella)
 
-        v = J.sonda_versione("/rotto/java", log=righe.append, esegui=esplode)
-        self.assertIsNone(v)
-        self.assertTrue(righe and "fallita" in righe[0])
-
-    def test_output_non_interpretabile_viene_segnalato(self):
-        righe = []
-        v = J.sonda_versione("/strano/java", log=righe.append,
-                             esegui=lambda *a, **k: _Risposta(stdout="ciao"))
-        self.assertIsNone(v)
-        self.assertTrue(righe and "non interpretabile" in righe[0])
+    def test_ignora_i_java_non_eseguibili(self, tmp_path, monkeypatch):
+        cartella = tmp_path / 'bin'
+        cartella.mkdir()
+        (cartella / 'java').write_text('non eseguibile')
+        monkeypatch.setenv('PATH', str(cartella))
+        assert java_env._java_da_path() is None
 
 
-class TestElencaCandidatiWindows(unittest.TestCase):
-    r"""La scansione delle cartelle vendor di Windows.
+class TestJavaHomeDaRegistry:
 
-    I PERCORSI SI COMPONGONO CON os.path.join, non concatenando backslash.
-    Sembra un dettaglio di stile e non lo e': su Linux il backslash NON e' un
-    separatore, quindi os.path.dirname di "C:\Program Files\Java\bin\java.exe"
-    torna stringa vuota, il finto albero resta senza cartelle e la scansione
-    non trova niente. Questi test passavano su Windows e fallivano in CI - e'
-    successo davvero, alla prima corsa del workflow.
+    def test_fuori_windows_torna_none(self, monkeypatch):
+        monkeypatch.setattr(java_env.os, 'name', 'posix')
+        assert java_env._java_home_da_registry() is None
 
-    Componendoli con os.path.join si prova la LOGICA (elenco dei vendor,
-    potatura sotto Microsoft, limite di profondita') su qualunque sistema, che
-    e' la parte che puo' rompersi. Quello che resta specifico di Windows e'
-    segnato con skipUnless.
-    """
+    def test_registry_con_versione_valida(self, monkeypatch):
+        class ChiaveFinta:
+            def __init__(self, valore):
+                self._v = valore
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
 
-    PF = os.path.join("C:" + os.sep, "Program Files")
+        class WinregFinto:
+            HKEY_LOCAL_MACHINE = 'HKLM'
 
-    def _elenca(self, files, environ=None, which=None):
-        f, d, w = _albero(files)
-        return J.elenca_candidati(
-            os_name="nt",
-            environ=environ if environ is not None else {"PROGRAMFILES": self.PF},
-            which=which or (lambda _n: None),
-            esiste_file=f, esiste_dir=d, cammina=w)
+            @staticmethod
+            def OpenKey(radice, percorso):
+                return ChiaveFinta(percorso)
 
-    def test_path_viene_per_primo(self):
-        atteso = _p(self.PF, "java.exe")
-        c = self._elenca([], which=lambda _n: atteso)
-        self.assertEqual(c, [atteso])
+            @staticmethod
+            def QueryValueEx(chiave, nome):
+                return ('C:\\Java\\jdk-21', 1)
 
-    def test_java_home(self):
-        home = _p("C:" + os.sep, "jdk17")
-        exe = _p(home, "bin", "java.exe")
-        c = self._elenca([exe], environ={"PROGRAMFILES": self.PF,
-                                         "JAVA_HOME": home})
-        self.assertIn(exe, [_p(x) for x in c])
-
-    def test_java_home_che_punta_a_niente_non_entra(self):
-        c = self._elenca([], environ={"PROGRAMFILES": self.PF,
-                                      "JAVA_HOME": _p("C:" + os.sep, "non", "esiste")})
-        self.assertEqual(c, [])
-
-    def test_trova_i_vendor(self):
-        c = self._elenca([
-            _p(self.PF, "Eclipse Adoptium", "jdk-17.0.9", "bin", "java.exe"),
-            _p(self.PF, "Java", "jre1.8.0_401", "bin", "java.exe"),
-        ])
-        self.assertEqual(len(c), 2)
-
-    def test_sotto_microsoft_si_entra_solo_nelle_jdk(self):
-        """Sotto la cartella Microsoft convivono decine di prodotti non Java:
-        camminarli tutti congelava la finestra per secondi."""
-        c = self._elenca([
-            _p(self.PF, "Microsoft", "jdk-17.0.9", "bin", "java.exe"),
-            _p(self.PF, "Microsoft", "Office", "root", "java.exe"),
-        ])
-        self.assertEqual(len(c), 1)
-        self.assertIn("jdk-17.0.9", c[0])
-
-    def test_oltre_la_profondita_massima_non_si_scende(self):
-        """java.exe non sta mai cosi' in fondo in una distribuzione standard,
-        e camminare l'albero intero era il difetto da cui e' nata la
-        potatura."""
-        c = self._elenca([
-            _p(self.PF, "Java", "a", "b", "c", "d", "bin", "java.exe"),
-        ])
-        self.assertEqual(c, [])
-
-    @unittest.skipUnless(os.name == "nt",
-                         "normcase piega le maiuscole solo su Windows: "
-                         "altrove i due percorsi restano diversi e non c'e' "
-                         "nessun duplicato da fondere")
-    def test_i_duplicati_si_contano_una_volta_sola(self):
-        """PATH e JAVA_HOME indicano spesso lo stesso eseguibile, scritto in
-        due modi: sonderemmo due volte lo stesso file."""
-        home = _p("C:" + os.sep, "jdk17")
-        exe = _p(home, "bin", "java.exe")
-        maiuscolo = exe.replace("jdk17", "JDK17")
-        self.assertNotEqual(maiuscolo, exe, "il caso di prova deve differire")
-        c = self._elenca([exe],
-                         environ={"PROGRAMFILES": self.PF, "JAVA_HOME": home},
-                         which=lambda _n: maiuscolo)
-        self.assertEqual(len(c), 1)
+        monkeypatch.setattr(java_env.os, 'name', 'nt')
+        monkeypatch.setitem(java_env.__dict__, 'winreg', WinregFinto)
+        assert java_env._java_home_da_registry() == 'C:\\Java\\jdk-21'
 
 
-class TestElencaCandidatiUnix(unittest.TestCase):
-    def _elenca(self, files, environ=None, which=None, radici=None):
-        f, d, w = _albero(files)
-        return J.elenca_candidati(
-            os_name="posix", environ=environ or {},
-            which=which or (lambda _n: None),
-            esiste_file=f, esiste_dir=d, cammina=w,
-            radici_unix=radici or ("/usr/lib/jvm",))
+class TestTrovaJavaHome:
 
-    def test_trova_il_java_di_apt(self):
-        """Il caso vero: macchina d'ufficio con Java installato da apt e
-        nessuna JAVA_HOME esportata. Prima il plugin diceva "non trovato"."""
-        atteso = _p("/usr/lib/jvm/java-17-openjdk-amd64/bin/java")
-        c = self._elenca([atteso])
-        self.assertEqual([_p(x) for x in c], [atteso])
+    def test_variabile_ambiente_vince_su_tutto(self, monkeypatch):
+        monkeypatch.setenv('JAVA_HOME', '/da/ambiente')
+        monkeypatch.setattr(java_env, '_java_home_da_shell', lambda: '/da/shell')
+        monkeypatch.setattr(java_env, '_java_da_path', lambda: '/da/path')
+        assert java_env.trova_java_home() == '/da/ambiente'
 
-    def test_cerca_java_non_java_exe(self):
-        c = self._elenca(["/usr/lib/jvm/jdk-21/bin/java.exe"])
-        self.assertEqual(c, [])
+    def test_ordine_shell_poi_path(self, monkeypatch):
+        monkeypatch.delenv('JAVA_HOME', raising=False)
+        monkeypatch.setattr(java_env, '_java_home_da_shell', lambda: None)
+        monkeypatch.setattr(java_env, '_java_da_path', lambda: '/da/path')
+        assert java_env.trova_java_home() == '/da/path'
 
-    def test_solo_dentro_una_cartella_bin(self):
-        """Un file di nome 'java' che non sta in bin/ non e' l'eseguibile:
-        e' un sorgente, uno script, una cartella di esempi."""
-        c = self._elenca(["/usr/lib/jvm/jdk-21/lib/java"])
-        self.assertEqual(c, [])
-
-    def test_radice_inesistente_non_esplode(self):
-        self.assertEqual(self._elenca([], radici=("/non/esiste",)), [])
+    def test_senza_java_torna_none(self, monkeypatch):
+        monkeypatch.delenv('JAVA_HOME', raising=False)
+        monkeypatch.setattr(java_env, '_java_home_da_shell', lambda: None)
+        monkeypatch.setattr(java_env, '_java_da_path', lambda: None)
+        monkeypatch.setattr(java_env, '_java_home_da_registry', lambda: None)
+        assert java_env.trova_java_home() is None
 
 
-class TestTrovaJava(unittest.TestCase):
-    def _esito(self, files, versioni, which=None):
-        f, d, w = _albero(files)
-        return J.trova_java(
-            sonda=lambda exe: versioni.get(_p(exe)),
-            os_name="posix", environ={}, which=which or (lambda _n: None),
-            esiste_file=f, esiste_dir=d, cammina=w,
-            radici_unix=("/usr/lib/jvm",))
+class TestMemoriaHeap:
 
-    def test_sceglie_la_versione_piu_alta_fra_quelle_che_funzionano(self):
-        otto = _p("/usr/lib/jvm/jdk-8/bin/java")
-        ventuno = _p("/usr/lib/jvm/jdk-21/bin/java")
-        diciassette = _p("/usr/lib/jvm/jdk-17/bin/java")
-        esito = self._esito([otto, ventuno, diciassette],
-                            {otto: (8, 0), ventuno: (21, 0), diciassette: (17, 0)})
-        self.assertEqual(_p(esito.percorso), ventuno)
-        self.assertEqual(esito.versione, (21, 0))
-        self.assertEqual(esito.n_candidati, 3)
+    def test_il_default_rimane_due_giga(self, monkeypatch):
+        monkeypatch.delenv('TIDASHBOARD_HEAP_GB', raising=False)
+        assert java_env.memoria_heap() == 2
 
-    def test_un_eseguibile_rotto_viene_scartato_anche_se_e_il_primo(self):
-        """E' il motivo per cui si esegue 'java -version' invece di fidarsi
-        del file: sul PATH di Windows c'e' spesso lo stub di WindowsApps, che
-        esiste e non parte."""
-        buono = _p("/usr/lib/jvm/jdk-11/bin/java")
-        stub = _p("/WindowsApps/stub/java")
-        esito = self._esito([buono], {buono: (11, 0)}, which=lambda _n: stub)
-        self.assertEqual(_p(esito.percorso), buono)
-        self.assertEqual(esito.versione, (11, 0))
-        self.assertEqual(esito.n_candidati, 2, "lo stub va comunque provato")
+    def test_valore_da_ambiente(self, monkeypatch):
+        monkeypatch.setenv('TIDASHBOARD_HEAP_GB', '8')
+        assert java_env.memoria_heap() == 8
 
-    def test_nessun_java(self):
-        esito = self._esito([], {})
-        self.assertIsNone(esito.percorso)
-        self.assertIsNone(esito.versione)
-        self.assertEqual(esito.n_candidati, 0)
-
-    def test_candidati_trovati_ma_nessuno_funzionante(self):
-        """Il chiamante distingue i due casi per dire cose diverse: "Java non
-        installato" e "Java installato ma rotto" si risolvono in modi
-        diversi."""
-        rotto = _p("/usr/lib/jvm/jdk-9/bin/java")
-        esito = self._esito([rotto], {})
-        self.assertIsNone(esito.percorso)
-        self.assertEqual(esito.n_candidati, 1)
+    def test_valori_assurdi_tornano_al_default(self, monkeypatch):
+        for scritta in ('0', '-3', 'tanta', '3.5', ''):
+            monkeypatch.setenv('TIDASHBOARD_HEAP_GB', scritta)
+            assert java_env.memoria_heap() == 2
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
+class TestAggiungiCartellaAPath:
+
+    def test_aggiunge_la_cartella_in_testa(self):
+        env = {'PATH': os.pathsep.join(['/usr/bin', '/bin'])}
+        java_env._aggiungi_cartella_a_path(env, '/opt/jdk/bin')
+        assert env['PATH'] == os.pathsep.join(['/opt/jdk/bin', '/usr/bin', '/bin'])
+
+    def test_cartella_gia_presente_non_duplica(self):
+        originale = os.pathsep.join(['/opt/jdk/bin', '/usr/bin'])
+        env = {'PATH': originale}
+        java_env._aggiungi_cartella_a_path(env, '/opt/jdk/bin')
+        assert env['PATH'] == originale
+
+    def test_path_vuoto_o_assente(self):
+        env = {}
+        java_env._aggiungi_cartella_a_path(env, '/opt/jdk/bin')
+        assert env['PATH'] == '/opt/jdk/bin'
+
+    def test_niente_cartella_non_tocca_niente(self):
+        env = {'PATH': '/usr/bin'}
+        java_env._aggiungi_cartella_a_path(env, '')
+        assert env['PATH'] == '/usr/bin'
+
+
+class TestAmbientePerJava:
+
+    def test_con_java_home_lo_mette_e_sistema_il_path(self, monkeypatch):
+        monkeypatch.setenv('PATH', '/usr/bin')
+        env = java_env.ambiente_per_java('/opt/jdk')
+        assert env['JAVA_HOME'] == '/opt/jdk'
+        assert env['PATH'].split(os.pathsep)[0] == os.path.join('/opt/jdk', 'bin')
+        assert env['TIDASHBOARD_TEST'] == ''
+
+    def test_senza_java_home_torna_l_ambiente_così_com_e(self, monkeypatch):
+        monkeypatch.setenv('PATH', '/usr/bin')
+        env = java_env.ambiente_per_java(None)
+        assert 'JAVA_HOME' not in env
+        assert env['PATH'] == '/usr/bin'
+
+
+class TestNoteDiSupporto:
+
+    def test_percorsi_java_ragionevoli(self):
+        for percorso in java_env._PERCORSI_JAVA_TIPICI:
+            assert isinstance(percorso, str) and percorso
+
+    def test_file_shell_ragionevoli(self):
+        for percorso in java_env._FILE_SHELL:
+            assert isinstance(percorso, str)

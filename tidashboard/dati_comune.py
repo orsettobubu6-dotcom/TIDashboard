@@ -1,221 +1,205 @@
-# TIDashboard - dati della misurazione ufficiale svizzera in QGIS
-# Copyright (C) 2026 Gabriele Peverelli
-#
-# Questo programma e' software libero: lo si puo' ridistribuire e modificare
-# secondo i termini della GNU General Public License pubblicata dalla Free
-# Software Foundation, versione 2 o (a scelta) una successiva. Il testo si
-# trova nel file LICENSE distribuito insieme al programma.
+"""Lettura dei dati di un comune (mutazioni + fondi + abbinamenti).
 
-# Lettura del nome del comune dai dati INTERLIS, per non farlo digitare a mano.
-#
-# Il comune e' una delle nove iscrizioni obbligatorie del cartiglio
-# (circ154_allegato2 cap.1.5.7): scriverlo a mano vuol dire poterlo sbagliare,
-# mentre nel modello MD01MUTI7MN95 c'e' gia', in due punti:
-#
-#  - Margine_del_piano.Layout_del_piano.Nome_comune - e' il nome pensato
-#    proprio per l'intestazione di un piano, quindi ha la precedenza;
-#  - Confini_comunali.Comune.Nome - l'elenco dei comuni del perimetro; una
-#    consegna puo' contenerne piu' d'uno (aggregazioni, exclavi), percio' si
-#    restituisce una lista e la scelta resta all'utente.
-#
-# I nomi delle tabelle non sono cablati: ili2gpkg li compone da topic e classe
-# in minuscolo, ma la regola e' cambiata fra le versioni, quindi si cercano per
-# forma (suffisso del nome, colonne presenti) leggendo il catalogo del
-# GeoPackage.
+Ogni ``CaricatoreDati`` lavora su un db rovina alla volta e restituisce
+un :class:`DatiComune` con tutto quello che serve ai dialoghi.
+"""
+
 import os
-import re
 import sqlite3
 
-# Colonna dedicata all'intestazione del piano: dove c'e', vince.
-COL_NOME_PIANO = "nome_comune"
-# Tabella dell'elenco comuni: nome che finisce per "_comune" (o "comune") con
-# una colonna "nome".
-SUFFISSO_TABELLA_COMUNE = "comune"
-COL_NOME = "nome"
+from qgis.PyQt.QtCore import QVariant
+from qgis.core import (
+    QgsFeature,
+    QgsField,
+    QgsGeometry,
+    QgsProject,
+    QgsVectorLayer,
+    QgsWkbTypes,
+)
+
+from .coordinate import bbox_da_geometrie, ingrandisci_bbox
+from .sqlite_uri import uri_sqlite_da_sorgente
+
+CAMPI_ABBINAMENTO = [
+    ('ogc_fid', QVariant.Int),
+    ('bfs_nr', QVariant.Int),
+    ('comune', QVariant.String),
+    ('numero_mu', QVariant.String),
+    ('numero_fondo', QVariant.String),
+    ('numero_griglia', QVariant.String),
+    ('area_mu', QVariant.Double),
+    ('area_fondo', QVariant.Double),
+    ('area_comune', QVariant.Double),
+    ('quota_fondo', QVariant.Double),
+    ('integrazione', QVariant.Double),
+]
 
 
-def _tabelle(con):
-    return [r[0] for r in con.execute(
-        "SELECT name FROM sqlite_master WHERE type='table'")]
+def uri_db_comune(tipo_sorgente, sorgente, tabella):
+    """Costruisce lo uri di apertura per una tabella del db rovina.
+
+    Il percorso sqlite è condiviso con :mod:`tidashboard.sqlite_uri`
+    (F3: una sola regex, un solo posto dove tenerla in salute).
+    """
+    if tipo_sorgente == 'gpkg':
+        return f'{sorgente}|layername={tabella}'
+    if tipo_sorgente == 'sqlite':
+        return uri_sqlite_da_sorgente(sorgente)
+    return sorgente
 
 
-def _colonne(con, tabella):
-    return [r[1].lower() for r in con.execute('PRAGMA table_info("%s")' % tabella)]
+class DatiComune:
+    """Contenitore dei dati letti per un comune."""
+
+    def __init__(self):
+        self.righe_mu = []
+        self.righe_fondi = []
+        self.righe_tabella3 = []
+        self.geometrie = []
+        self.area_totale = 0.0
+        self.nomi_colonne_mu = []
+        self.colonne_presenti_tabella3 = []
 
 
-# La colonna con cui ili2gpkg tiene separati i comuni dentro un archivio.
-COL_DATASET = "t_datasetname"
+class CaricatoreDati:
+    """Legge mutazioni, fondi e abbinamenti di un comune."""
 
+    def __init__(self, tipo_sorgente, sorgente):
+        self.tipo_sorgente = tipo_sorgente
+        self.sorgente = sorgente
+        self._tabella3_letta = False
+        self._avviso_tabella3_mancante = False
+        self._avviso_colonne_mancanti = False
 
-def _valori(con, tabella, colonna, comune=None):
-    """Valori distinti, non vuoti, nell'ordine in cui compaiono.
+    def carica(self, comune, campo_comune_mu, campo_comune_fondi):
+        dati = DatiComune()
+        self._carica_mu(comune, campo_comune_mu, dati)
+        self._carica_fondi(comune, campo_comune_fondi, dati)
+        self._carica_tabella3(comune, dati)
+        return dati
 
-    'comune' RESTRINGE AL SOLO COMUNE indicato (il numero, che e' il nome del
-    dataset). Serve perche' un archivio puo' contenere piu' comuni e le
-    risposte che ne escono finiscono nell'intestazione e nel cartiglio del
-    piano, che parlano di UN comune: senza il filtro, il piano di Coldrerio
-    dichiarava la data di Lavertezzo.
+    def _apri(self, tabella):
+        layer = QgsVectorLayer(uri_db_comune(self.tipo_sorgente, self.sorgente, tabella), tabella, 'ogr')
+        return layer if layer.isValid() else None
 
-    Se la colonna del dataset non c'e' - archivio di un comune solo, fatto
-    prima del multi-comune - il filtro si ignora invece di dare zero risultati:
-    li' tutte le righe sono di quell'unico comune, e la risposta senza filtro
-    e' gia' quella giusta."""
-    dove, valori = "", ()
-    if comune and COL_DATASET in _colonne(con, tabella):
-        dove = ' WHERE "%s" = ?' % COL_DATASET
-        valori = (str(comune),)
-    visti = []
-    for (v,) in con.execute(
-            'SELECT DISTINCT "%s" FROM "%s"%s' % (colonna, tabella, dove), valori):
-        testo = (v or "").strip() if isinstance(v, str) else ""
-        if testo and testo not in visti:
-            visti.append(testo)
-    return visti
+    def _carica_mu(self, comune, campo, dati):
+        layer = self._apri('MU_fondi')
+        if layer is None:
+            return
+        layer.setSubsetString(f'"{campo}" = \'{comune}\'')
+        campi = [campo.name() for campo in layer.fields()]
+        dati.nomi_colonne_mu = campi
+        for el in layer.getFeatures():
+            riga = {nome: el.attribute(nome) for nome in campi}
+            dati.righe_mu.append(riga)
+            geom = el.geometry()
+            if geom and not geom.isEmpty():
+                dati.geometrie.append(QgsGeometry(geom))
+                dati.area_totale += geom.area()
+        layer.setSubsetString('')
 
+    def _carica_fondi(self, comune, campo, dati):
+        layer = self._apri('MU_fondi')
+        if layer is None:
+            return
+        layer.setSubsetString(f'"{campo}" = \'{comune}\'')
+        for el in layer.getFeatures():
+            dati.righe_fondi.append(el.attributes())
+        layer.setSubsetString('')
 
-def leggi_comuni(percorso_gpkg, comune=None):
-    """Nomi di comune trovati nel GeoPackage, i piu' attendibili per primi.
+    def _carica_tabella3(self, comune, dati):
+        if self._tabella3_letta:
+            return
+        self._tabella3_letta = True
+        layer = self._apri('Tabella3')
+        if layer is None:
+            self._avviso_tabella3_mancante = True
+            return
+        colonne_volute = [nome for nome, _ in CAMPI_ABBINAMENTO]
+        presenti = [campo.name() for campo in layer.fields()]
+        mancanti = [nome for nome in colonne_volute if nome not in presenti]
+        if mancanti:
+            self._avviso_colonne_mancanti = True
+        layer.setSubsetString(f"comune = '{comune}'")
+        for el in layer.getFeatures():
+            riga = []
+            for nome in colonne_volute:
+                riga.append(el.attribute(nome) if nome in presenti else None)
+            dati.righe_tabella3.append(riga)
+        layer.setSubsetString('')
 
-    'comune' e' il numero del comune attivo: indicandolo si legge SOLO quello,
-    che e' cio' che va in intestazione quando l'archivio ne contiene piu' d'uno
-    (senza, l'intestazione diventava "Coldrerio, Lavertezzo").
+    def _copia_tabella_sqlite(self, originale, destinazione, percorso_db, tabella):
+        """Copia una tabella sqlite: lenta con i trigger, veloce senza."""
+        if self._tabella_ha_trigger(percorso_db, tabella):
+            self._copia_con_i_trigger(originale, destinazione, tabella)
+            return
+        # percorso veloce: insert from select
+        destinazione.startEditing()
+        for el in originale.getFeatures():
+            nuova = QgsFeature(destinazione.fields())
+            nuova.setAttributes(el.attributes())
+            nuova.setGeometry(el.geometry())
+            destinazione.addFeature(nuova)
+        destinazione.commitChanges()
 
-    Ritorna una lista vuota se il file non c'e', non e' leggibile o non
-    contiene nessuna delle due fonti: l'assenza del dato non deve impedire di
-    produrre la planimetria, solo di darlo per scontato."""
-    if not percorso_gpkg or not os.path.isfile(str(percorso_gpkg)):
-        return []
-    try:
-        # Sola lettura: il GeoPackage puo' essere aperto da QGIS nello stesso
-        # momento, e questa e' una consultazione, non una modifica.
-        con = sqlite3.connect("file:%s?mode=ro" % str(percorso_gpkg), uri=True)
-    except sqlite3.Error:
-        return []
-
-    nomi = []
-    try:
-        tabelle = _tabelle(con)
-        # 1) il nome pensato per l'intestazione del piano
-        for tabella in tabelle:
-            if tabella.startswith(("gpkg_", "rtree_", "sqlite_")):
-                continue
-            if COL_NOME_PIANO in _colonne(con, tabella):
-                for nome in _valori(con, tabella, COL_NOME_PIANO, comune):
-                    if nome not in nomi:
-                        nomi.append(nome)
-        # 2) l'elenco dei comuni del perimetro
-        for tabella in tabelle:
-            if not tabella.lower().endswith(SUFFISSO_TABELLA_COMUNE):
-                continue
-            if COL_NOME not in _colonne(con, tabella):
-                continue
-            for nome in _valori(con, tabella, COL_NOME, comune):
-                if nome not in nomi:
-                    nomi.append(nome)
-    except sqlite3.Error:
-        return nomi
-    finally:
-        con.close()
-    return nomi
-
-
-# Tabelle di attualizzazione del modello: ogni tema ne ha una, e portano la
-# data dell'ultimo aggiornamento di quel tema.
-PREFISSO_TENUTA = "tenuta_a_giorno"
-# Il modello (MD01MUTI7MN95.ili, TABLE Tenuta_a_giorno_Comune) dice: "Per gli
-# aggiornamenti futuri, la data da inserire e' In_vigore. Data1 corrisponde ai
-# vecchi aggiornamenti e non viene piu' usato". Si prova quindi prima in_vigore.
-COLONNE_DATA = ("in_vigore", "data1")
-# Una data ISO, aaaa-mm-gg. Serve a distinguerla da una data scritta all'uso
-# svizzero (12.03.2024), che ha esattamente la stessa lunghezza.
-_ISO = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-
-
-def data_estrazione_itf(percorso_itf):
-    """Data di estrazione del file ITF, letta dalla data di modifica del file.
-
-    L'ITF NON contiene una data al suo interno: verificato sull'intestazione di
-    una consegna reale, che porta solo MTID, MODL e il filtro di esportazione.
-    L'unica traccia di quando e' stato prodotto e' quindi il timestamp del file.
-
-    Si usa la data di MODIFICA e non quella di creazione: la seconda, su
-    Windows, e' il momento in cui la copia locale e' stata scritta (cioe' quando
-    l'hai scaricata), mentre la prima viene conservata dalla copia e risale a
-    quando il sistema di esportazione ha scritto il file. Riscontrato su una
-    consegna reale: modifica 02.09.2024, creazione della copia 07.08.2025.
-
-    LIMITE: e' un dato del file system, non del contenuto. Se il file viene
-    riscritto o trasferito con strumenti che non conservano il timestamp, la
-    data cambia. Per questo resta una proposta, modificabile nell'interfaccia.
-
-    Ritorna 'gg.mm.aaaa' oppure "" se il file non c'e'."""
-    import datetime
-    if not percorso_itf or not os.path.isfile(str(percorso_itf)):
-        return ""
-    try:
-        quando = os.stat(str(percorso_itf)).st_mtime
-    except OSError:
-        return ""
-    return datetime.datetime.fromtimestamp(quando).strftime("%d.%m.%Y")
-
-
-def leggi_data_validita(percorso_gpkg, comune=None):
-    """Data di validita' dei dati, letta dalle tabelle di attualizzazione.
-
-    "Stato al" nel cartiglio e' la data dei DATI, non quella della stampa: sta
-    nell'ITF, in Tenuta_a_giorno_* (una per tema). Si prende la piu' RECENTE fra
-    tutti i temi, che e' lo stato della consegna nel suo insieme.
-
-    Ritorna 'gg.mm.aaaa' oppure "" se il dato non c'e'."""
-    if not percorso_gpkg or not os.path.isfile(str(percorso_gpkg)):
-        return ""
-    try:
-        con = sqlite3.connect("file:%s?mode=ro" % str(percorso_gpkg), uri=True)
-    except sqlite3.Error:
-        return ""
-    massima = ""
-    try:
-        for tabella in _tabelle(con):
-            if PREFISSO_TENUTA not in tabella.lower():
-                continue
-            colonne = _colonne(con, tabella)
-            for nome in COLONNE_DATA:
-                if nome not in colonne:
-                    continue
-                for v in _valori(con, tabella, nome, comune):
-                    # ili2gpkg le scrive ISO (aaaa-mm-gg): il confronto fra
-                    # stringhe in quel formato e' gia' cronologico.
-                    #
-                    # SI CONTROLLA IL FORMATO, non la lunghezza. Il filtro era
-                    # len(v) == 10, e una data scritta all'uso svizzero -
-                    # "12.03.2024" - ha esattamente dieci caratteri: passava,
-                    # e poi lo split("-") qui sotto alzava ValueError su un
-                    # dato che nessuno aveva promesso fosse ISO.
-                    if _ISO.match(v or "") and v > massima:
-                        massima = v
-                break
-    except sqlite3.Error:
-        pass
-    finally:
-        con.close()
-    if not massima:
-        return ""
-    anno, mese, giorno = massima.split("-")
-    return "%s.%s.%s" % (giorno, mese, anno)
-
-
-def gpkg_dei_layer(layers):
-    """Percorso del GeoPackage da cui provengono i layer caricati.
-
-    Si ricava dalla source dei layer ("...gpkg|layername=xxx") invece che dal
-    campo di testo dell'interfaccia: quel campo puo' essere stato cambiato dopo
-    l'importazione, i layer no."""
-    for layer in (layers or []):
+    def _tabella_ha_trigger(self, percorso_db, tabella):
         try:
-            sorgente = layer.source()
-        except Exception:
-            continue
-        percorso = sorgente.split("|", 1)[0]
-        if percorso.lower().endswith(".gpkg") and os.path.isfile(percorso):
-            return percorso
-    return ""
+            con = sqlite3.connect(percorso_db)
+            try:
+                return self._ci_sono_trigger(con, tabella)
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return False
+
+    @staticmethod
+    def _ci_sono_trigger(con, tabella):
+        righe = con.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name=?",
+            (tabella,),
+        ).fetchall()
+        return len(righe) > 0
+
+    def _copia_con_i_trigger(self, originale, destinazione, tabella):
+        # percorso lento: una feature alla volta, lasciando scattare i trigger
+        destinazione.startEditing()
+        for el in originale.getFeatures():
+            nuova = QgsFeature(destinazione.fields())
+            nuova.setAttributes(el.attributes())
+            nuova.setGeometry(el.geometry())
+            destinazione.addFeature(nuova)
+        destinazione.commitChanges()
+
+    def bbox_del_comune(self, dati):
+        if not dati.geometrie:
+            return None
+        return ingrandisci_bbox(bbox_da_geometrie(dati.geometrie))
+
+
+def comuni_da_layer(layer):
+    """Elenco ordinato dei comuni presenti in un layer poligonale."""
+    if layer.type() != 0:  # non vettoriale
+        return []
+    if layer.geometryType() != QgsWkbTypes.PolygonGeometry:
+        return []
+    indice = layer.fields().indexOf('NOME_COMUNE')
+    if indice < 0:
+        return []
+    nomi = set()
+    for el in layer.getFeatures():
+        nome = el.attribute(indice)
+        if nome:
+            nomi.add(str(nome).strip())
+    return sorted(nomi)
+
+
+def salva_layer_nel_progetto(layer, nome):
+    """Registra il layer nel progetto corrente."""
+    layer.setName(nome)
+    QgsProject.instance().addMapLayer(layer)
+    return layer
+
+
+def db_in_uso(percorso):
+    """Vero se il file del db esiste e non è vuoto."""
+    return os.path.isfile(percorso) and os.path.getsize(percorso) > 0
