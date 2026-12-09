@@ -16,11 +16,15 @@ line-length = 100
 
 [lint]
 ignore = [
-    # Formattazione con "%" invece delle f-string. Non e' una svista: TUTTO
-    # il plugin formatta cosi', dai messaggi di log alle etichette del
-    # cartiglio. Convertire i tre file che la CI controlla li renderebbe gli
-    # unici diversi dagli altri quindici moduli - cioe' peggiorerebbe la
-    # leggibilita' d'insieme per compiacere una regola di stile.
+    # Formattazione con "%" invece delle f-string. La convenzione di
+    # MAGGIORANZA del progetto e' "%": quasi tutti i moduli la usano
+    # in modo esclusivo. Ma non TUTTO il plugin: simbologia.py e stili.py
+    # sono a f-string, e tidashboard.py mescola le due forme (~190 "%"
+    # contro ~90 f-string). La regola resta spenta perche' convertire
+    # centinaia di punti nei moduli esistenti sarebbe un diff enorme a
+    # comportamento invariato, e convertire solo i file che la CI
+    # controlla aggiungerebbe una terza forma locale senza guadagnare
+    # niente: i moduli nuovi possono usare la forma che preferiscono.
     "UP031",
 
     # "class X(object)" invece di "class X". Stessa ragione: le piccole
