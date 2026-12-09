@@ -251,8 +251,17 @@ def _envelope(blob):
     if codice != 1:                      # 0 = assente; 2..4 = con z/m
         if codice in (2, 3, 4):
             n = {2: 6, 3: 6, 4: 8}[codice]
+            # L'intestazione dichiara l'envelope, ma un blob troncato
+            # (conversione interrotta, copia parziale) non lo contiene
+            # tutto: senza il controllo struct.unpack_from solleva, e
+            # struct.error non e' una sqlite3.Error - usciva dallo slot
+            # di ricerca senza messaggio.
+            if len(b) < 8 + 8 * n:
+                return None
             valori = struct.unpack_from(ordine + "%dd" % n, b, 8)
             return (valori[0], valori[2], valori[1], valori[3])
+        return None
+    if len(b) < 40:                      # 8 di intestazione + 4 double
         return None
     minx, maxx, miny, maxy = struct.unpack_from(ordine + "4d", b, 8)
     return (minx, miny, maxx, maxy)
@@ -641,12 +650,18 @@ class Risultati(list):
         return self.problema is None
 
 
+try:
+    from .sqlite_uri import uri_sola_lettura
+except ImportError:
+    from sqlite_uri import uri_sola_lettura
+
+
 def _apri(percorso_gpkg):
     if not percorso_gpkg or not os.path.isfile(str(percorso_gpkg)):
         return None
     try:
         # Sola lettura: la ricerca non deve poter toccare i dati.
-        return sqlite3.connect("file:%s?mode=ro" % str(percorso_gpkg), uri=True)
+        return sqlite3.connect(uri_sola_lettura(percorso_gpkg), uri=True)
     except sqlite3.Error:
         return None
 
@@ -809,10 +824,13 @@ def _estensioni_parti(con, parti, ids):
         sql = ('SELECT "%s", geometria FROM "%s" WHERE "%s" IN (%s)'
                % (riferimento, tabella, riferimento, segnaposti))
         for tid, blob in con.execute(sql, ids):
+            # Il conteggio delle parti viene PRIMA del ripiego sull'envelope:
+            # una parte senza envelope resta una parte, e saltarla col
+            # continue faceva tornare un numero di parti piu' basso del vero.
+            quante[tid] = quante.get(tid, 0) + 1
             est = _envelope(blob)
             if not est:
                 continue
-            quante[tid] = quante.get(tid, 0) + 1
             per_id[tid] = _unione([per_id.get(tid), est])
             # I vertici servono solo a sapere se il fondo ci starebbe GIRANDO
             # il foglio. Se il WKB e' troncato si resta con il solo envelope,

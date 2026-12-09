@@ -19,6 +19,11 @@
 import os
 import sqlite3
 
+try:
+    from .sqlite_uri import uri_sola_lettura
+except ImportError:
+    from sqlite_uri import uri_sola_lettura
+
 # La tabella del registro. Prefisso esplicito perche' vive accanto alle
 # tabelle di ili2gpkg e a quelle di GeoPackage: chi apre il file deve vedere
 # a colpo d'occhio che questa e' nostra.
@@ -147,7 +152,7 @@ def _apri(percorso_gpkg, scrittura=False):
     try:
         if scrittura:
             return sqlite3.connect(percorso)
-        return sqlite3.connect("file:%s?mode=ro" % percorso, uri=True)
+        return sqlite3.connect(uri_sola_lettura(percorso), uri=True)
     except sqlite3.Error:
         return None
 
