@@ -2,6 +2,31 @@
 
 ## Non ancora pubblicato
 
+**Chiusa una serie di falle trovate rileggendo il codice.** Le correzioni,
+ognuna con la sua prova di regressione: il caso vero del crash con thread
+attivi non era la X della finestra — quella la nasconde soltanto — ma il
+ricaricamento del plugin e l'uscita da QGIS, dove la finestra viene
+distrutta davvero: ora `unload()` ferma i worker prima, e la chiusura con
+lavoro in corso chiede **una** conferma sola (le due domande in fila
+permettevano di tenere la finestra aperta col processo Java già ucciso);
+un file che non si apre ferma l'importazione con un messaggio chiaro invece
+di fallire minuti dopo dentro Java; gli URI SQLite dei percorsi con `%`,
+`?` e `#` nel nome sono costruiti in **un modulo solo** (`sqlite_uri.py`)
+usato dai cinque punti che aprono GeoPackage — prima erano tre copie con
+tre livelli di correttezza, e `#` apriva un database vuoto in silenzio; un
+GeoPackage con geometrie tronche non fa più scappare un `struct.error` non
+previsto; la consegna sposta la `symbols/` trovata **solo se diversa** da
+quella del plugin (prima: cancellata; nella prima correzione: spostata
+sempre, accumulando copie a ogni consegna); i nomi con entità XML
+(`&amp;`) tornano a corrispondere fra progetto e filesystem; uno
+scaricamento interrotto non lascia più l'archivio a metà spacciato per
+buono, i redirect verso HTTP vengono rifiutati e il jar di ili2gpkg è
+riconosciuto dal contenuto prima di essere eseguito. Due correzioni
+proposte e poi **ritirate** dopo la verifica sui dati reali: la forma
+stretta di IdentAN (avrebbe nascosto le aree di numerazione non TICCCSS,
+che la 1.3.3 gestiva già) e il conteggio degli ATTRIB nel DXF (il jar di
+av2geobau non ne scrive mai).
+
 **L'orientamento dei simboli arriva davvero sui punti.** Cinque tabelle
 `Simbolo*` del modello non hanno geometria: portano solo `Ori`, l'angolo con cui
 va disegnato il simbolo del punto a cui si riferiscono, e l'unico modo di
