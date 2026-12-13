@@ -1,6 +1,19 @@
 # Diario delle versioni
 
-## Non ancora pubblicato
+## 1.4.0 · In revisione
+
+- Le sei schede scorrono indipendentemente dalla testata. Prodotto e comune
+  restano accessibili anche senza un archivio. I pulsanti seguono il tema Qt.
+- La guida ai requisiti, la ricerca del centro e il registro si possono
+  richiudere. Il centro agganciato e i contatori restano visibili.
+- Importazione singola e da cartella sono affiancate. In DXF il pulsante
+  per cambiare ITF compare scegliendo un altro file. La consegna distingue
+  il layout PB-MU dalla cartella per QGIS Server.
+- Al primo avvio l'eliminazione resta disabilitata senza archivio.
+  Le etichette proteggono dal markup i nomi e le diagnosi provenienti dai dati.
+- Dieci nuove prove Qt e un controllo offscreen dedicato nella CI.
+
+### Modifiche precedenti già presenti su main
 
 **L'orientamento dei simboli arriva davvero sui punti.** Cinque tabelle
 `Simbolo*` del modello non hanno geometria: portano solo `Ori`, l'angolo con cui
