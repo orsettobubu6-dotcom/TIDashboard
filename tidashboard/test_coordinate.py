@@ -131,7 +131,7 @@ class TestSpaziInvisibili(unittest.TestCase):
                          (2718000.0, 1082000.0))
 
     def test_spazio_stretto(self):
-        self.assertEqual(self._coppia("2718000 1082000"),
+        self.assertEqual(self._coppia("2718000 1082000"),
                          (2718000.0, 1082000.0))
 
     def test_migliaia_scritte_con_lo_spazio(self):
