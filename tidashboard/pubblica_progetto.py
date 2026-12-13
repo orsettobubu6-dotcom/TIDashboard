@@ -71,11 +71,13 @@
 # capabilities WMS ci siano. E' lo stesso mestiere di verifica_dxf.py: un
 # secondo parere su quello che abbiamo scritto.
 
+import hashlib
 import os
 import re
 import shutil
 import sqlite3
 import zipfile
+from xml.sax.saxutils import unescape as _xml_unescape
 
 # qgis.core serve a tutto il modulo TRANNE verifica_consegna(), che legge un
 # file e basta: cosi' il controllo dell'artefatto puo' girare anche dove QGIS
@@ -96,6 +98,11 @@ try:
     from .ordinamento import _raw_table_name
 except ImportError:
     from ordinamento import _raw_table_name
+
+try:
+    from .sqlite_uri import uri_sola_lettura
+except ImportError:
+    from sqlite_uri import uri_sola_lettura
 
 CRS_MU = "EPSG:2056"
 CRS_WEB = "EPSG:3857"
@@ -508,6 +515,23 @@ def ripristina_gpkg(toccati):
 
 # --- LA CARTELLA DI CONSEGNA ---------------------------------------------
 
+
+def _alberi_uguali(primo, secondo):
+    """True se le due cartelle contengono gli stessi file con lo stesso
+    contenuto (nomi relativi, dimensione e MD5). I metadati non contano:
+    quel che finisce sul server e' il contenuto."""
+    def mappa(radice):
+        visti = {}
+        for base, _cartelle, file in os.walk(radice):
+            for nome in file:
+                pieno = os.path.join(base, nome)
+                relativo = os.path.relpath(pieno, radice)
+                with open(pieno, "rb") as f:
+                    visti[relativo] = (os.path.getsize(pieno),
+                                       hashlib.md5(f.read()).hexdigest())
+        return visti
+    return mappa(primo) == mappa(secondo)
+
 def _copia_dotazione(plugin_dir, dest):
     """Font e SVG: QGIS Server non gira il plugin e non vede tidashboard/."""
     font_dst = os.path.join(dest, "fonts")
@@ -521,13 +545,34 @@ def _copia_dotazione(plugin_dir, dest):
     svg_src = os.path.join(plugin_dir, "symbols")
     svg_dst = os.path.join(dest, "symbols")
     n_svg = 0
+    spostata = None
     if os.path.isdir(svg_src):
-        if os.path.isdir(svg_dst):
-            shutil.rmtree(svg_dst)
-        shutil.copytree(svg_src, svg_dst)
+        if os.path.isdir(svg_dst) and _alberi_uguali(svg_src, svg_dst):
+            # Il caso comune: la symbols/ della consegna precedente e'
+            # quella del plugin, immutata. Ricopiarla non serve, e
+            # spostarla accumulerebbe una symbols.precedente-N a ogni
+            # consegna nella stessa cartella.
+            pass
+        else:
+            if os.path.isdir(svg_dst):
+                # MAI cancellare una symbols/ trovata gia' li': se e'
+                # diversa da quella del plugin qualcuno l'ha toccata
+                # (simboli aggiunti a mano per una consegna precedente),
+                # e un rmtree li porterebbe via senza chiedere. La si
+                # sposta a fianco con un nome datato: resta visibile e
+                # recuperabile, e la consegna nuova parte da una pulita.
+                base = svg_dst + ".precedente"
+                candidata = base
+                contatore = 2
+                while os.path.exists(candidata):
+                    candidata = "%s-%d" % (base, contatore)
+                    contatore += 1
+                os.rename(svg_dst, candidata)
+                spostata = candidata
+            shutil.copytree(svg_src, svg_dst)
         for radice, _cartelle, file in os.walk(svg_dst):
             n_svg += len([f for f in file if f.lower().endswith(".svg")])
-    return n_font, n_svg
+    return n_font, n_svg, spostata
 
 
 def comuni_del_gpkg(percorso):
@@ -538,7 +583,7 @@ def comuni_del_gpkg(percorso):
     if not percorso or not os.path.isfile(str(percorso)):
         return []
     try:
-        con = sqlite3.connect("file:%s?mode=ro" % str(percorso), uri=True)
+        con = sqlite3.connect(uri_sola_lettura(percorso), uri=True)
     except sqlite3.Error:
         return []
     try:
@@ -693,7 +738,7 @@ def consegna(cartella, project, gpkg_path, plugin_dir, titolo="",
     # accorge finche' il file non e' gia' partito.
     comuni_nel_file = comuni_del_gpkg(gpkg_dst)
 
-    n_font, n_svg = _copia_dotazione(plugin_dir, dest)
+    n_font, n_svg, symbols_salvata = _copia_dotazione(plugin_dir, dest)
     _scrivi_leggimi(dest, titolo, n_font, comuni_nel_file)
 
     qgz = os.path.join(dest, os.path.basename(dest) + ".qgz")
@@ -737,6 +782,7 @@ def consegna(cartella, project, gpkg_path, plugin_dir, titolo="",
 
     return {"qgz": qgz, "gpkg": gpkg_dst, "n_font": n_font, "n_svg": n_svg,
             "n_layer": len(stati_layer),
+            "symbols_salvata": symbols_salvata,
             "n_privati": sum(1 for s in stati_layer if e_privato(s["layer"]))}
 
 
@@ -749,6 +795,16 @@ _RE_LAYER = re.compile(
     re.DOTALL)
 PROVIDER_DI_FILE = ("ogr", "gdal")
 _RE_SVG = re.compile(r'value="([^"]*\.svg)"', re.IGNORECASE)
+
+
+def _pulisci_xml(testo):
+    """Decodifica le entita' XML in un valore estratto dal progetto.
+
+    Le regex qui sopra lavorano sul testo grezzo del .qgs, dove QGIS scrive
+    i percorsi in forma escaped: "R&S" arriva come "R&amp;S", e ogni
+    controllo sul file system fallirebbe su un file che c'e' - con il
+    rilievo "assente dalla cartella" per colpa nostra."""
+    return _xml_unescape(testo, {"&quot;": '"', "&apos;": "'"})
 _RE_FONT = re.compile(r'(?:fontFamily|name="font" type="QString" value)="([^"]+)"')
 _RE_PRIVATO = re.compile(r"<Private>(\d)</Private>")
 
@@ -877,7 +933,7 @@ def verifica_consegna(cartella):
     #   memory         -> non e' un file e non esiste fuori da questa sessione:
     #                     sul server quel layer sarebbe vuoto, e va detto;
     #   wms, wfs, ...   -> vive sulla rete, sul server va benissimo.
-    coppie = _RE_LAYER.findall(xml)
+    coppie = [(_pulisci_xml(d), p) for d, p in _RE_LAYER.findall(xml)]
     datasource = [d for d, _p in coppie]
     controlla([d for d, p in coppie if p in PROVIDER_DI_FILE], "dato")
     for _d, p in coppie:
@@ -886,7 +942,7 @@ def verifica_consegna(cartella):
                            "esistono fuori da questa sessione e sul server "
                            "sarebbe vuoto")
             break
-    svg = sorted(set(_RE_SVG.findall(xml)))
+    svg = sorted({_pulisci_xml(s) for s in _RE_SVG.findall(xml)})
     controlla(svg, "simbolo SVG")
 
     if "<Private>" not in xml:
