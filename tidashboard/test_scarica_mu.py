@@ -260,5 +260,49 @@ class TestScaricamento(unittest.TestCase):
         self.assertEqual(os.listdir(cartella), [])
 
 
+class TestRedirectHttp(unittest.TestCase):
+    """Un redirect da https:// a http:// degrada il canale in chiaro in
+    silenzio: va rifiutato, non seguito - l'MD5 viaggia sul canale stesso
+    e non potrebbe smascherare la sostituzione."""
+
+    def test_redirect_verso_http_rifiutato(self):
+        import urllib.error
+        import urllib.request
+        gestore = S._SoloRedirectHttps()
+        req = urllib.request.Request("https://data.geo.ti.ch/archivio.zip")
+        with self.assertRaises(urllib.error.HTTPError):
+            gestore.redirect_request(req, None, 302, "Found", {},
+                                     "http://data.geo.ti.ch/archivio.zip")
+
+    def test_redirect_fra_https_seguito(self):
+        import urllib.request
+        gestore = S._SoloRedirectHttps()
+        req = urllib.request.Request("https://data.geo.ti.ch/archivio.zip")
+        nuovo = gestore.redirect_request(req, None, 302, "Found", {},
+                                         "https://www4.ti.ch/archivio.zip")
+        self.assertIsNotNone(nuovo, "un redirect HTTPS legittimo va seguito")
+        self.assertEqual(nuovo.full_url, "https://www4.ti.ch/archivio.zip")
+
+
+class TestLimiteEstrazione(unittest.TestCase):
+    """Uno zip malevolo si espande senza freni (zip bomb): oltre il limite
+    l'archivio e' rifiutato e i file gia' scritti si tolgono."""
+
+    def test_archivio_che_si_espande_troppo(self):
+        cartella = tempfile.mkdtemp()
+        zippato = os.path.join(cartella, "bomba.zip")
+        with zipfile.ZipFile(zippato, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("comune.itf", "X" * 500)
+        vecchio = S.LIMITE_ESTRAZIONE
+        S.LIMITE_ESTRAZIONE = 100
+        try:
+            with self.assertRaises(S.ArchivioNonValido):
+                S.estrai_itf(zippato, cartella)
+            self.assertEqual(os.listdir(cartella), ["bomba.zip"],
+                             "l'estrazione fallita ha lasciato file in giro")
+        finally:
+            S.LIMITE_ESTRAZIONE = vecchio
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

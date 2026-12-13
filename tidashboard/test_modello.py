@@ -111,11 +111,14 @@ class TestItf(unittest.TestCase):
         self.assertIn("non posso verificare", M.spiega(esito, trovato))
 
     def test_file_inesistente(self):
+        """Un file che non si apre e' un fatto, non un dubbio: l'importazione
+        fallirebbe dentro Java minuti dopo, con un errore criptico. Blocca."""
         esito, _ = M.controlla_itf(os.path.join(tempfile.mkdtemp(), "manca.itf"))
         self.assertEqual(esito, M.NON_LEGGIBILE)
-        self.assertFalse(M.e_bloccante(esito))
+        self.assertTrue(M.e_bloccante(esito))
         self.assertEqual(M.controlla_itf(""), (M.NON_LEGGIBILE, ""))
         self.assertEqual(M.controlla_itf(None), (M.NON_LEGGIBILE, ""))
+        self.assertIn("non si apre", M.spiega(esito, ""))
 
     def test_non_legge_tutto_il_file(self):
         """Gli ITF veri arrivano a 200 MB: la riga MODL sta in testa e si legge
@@ -185,6 +188,46 @@ class TestCoerenzaConLoScaricamento(unittest.TestCase):
         from tidashboard import scarica_mu as S
         percorso = _itf(tempfile.mkdtemp())
         self.assertEqual(S.modello_dichiarato(percorso), M.modello_di_itf(percorso))
+
+
+class TestSpiegaMaiVuotaSuErrore(unittest.TestCase):
+    """Chi chiama interpreta il messaggio vuoto come "tutto a posto": un
+    file che non si apre DEVE produrre un messaggio, o l'importazione parte
+    e fallisce dentro Java con un errore criptico."""
+
+    def test_non_leggibile_ha_un_messaggio(self):
+        msg = M.spiega(M.NON_LEGGIBILE, "MD01MUTI7MN95", "l'importazione")
+        self.assertTrue(msg.strip(), "spiega(NON_LEGGIBILE) era ''")
+
+    def test_ok_resta_silenzioso(self):
+        self.assertEqual(M.spiega(M.OK, M.MODELLO_ATTESO), "")
+
+
+class TestGpkgNomeConCaratteriSpeciali(unittest.TestCase):
+    """Nell'URI SQLite '%' e '?' sono speciali: "a%20b.gpkg" apriva
+    "a b.gpkg" e un '?' troncava il percorso."""
+
+    def _gpkg_con_modello(self, percorso, modello):
+        con = sqlite3.connect(percorso)
+        con.execute("CREATE TABLE t_ili2db_model (modelname TEXT)")
+        con.execute("INSERT INTO t_ili2db_model VALUES (?)", (modello,))
+        con.commit()
+        con.close()
+
+    def test_percentuale_nel_nome(self):
+        cartella = tempfile.mkdtemp()
+        self._gpkg_con_modello(os.path.join(cartella, "a b.gpkg"),
+                               "ModelloSbagliato")
+        giusto = os.path.join(cartella, "a%20b.gpkg")
+        self._gpkg_con_modello(giusto, M.MODELLO_ATTESO)
+        self.assertEqual(M.modelli_di_gpkg(giusto), [M.MODELLO_ATTESO])
+
+    @unittest.skipIf(os.name == "nt",
+                     "il '?' non e' ammesso nei nomi di file su Windows")
+    def test_punto_interrogativo_nel_nome(self):
+        giusto = os.path.join(tempfile.mkdtemp(), "dati?.gpkg")
+        self._gpkg_con_modello(giusto, M.MODELLO_ATTESO)
+        self.assertEqual(M.modelli_di_gpkg(giusto), [M.MODELLO_ATTESO])
 
 
 if __name__ == "__main__":

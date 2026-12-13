@@ -217,6 +217,51 @@ class TestUnComuneSoloDentroUnArchivio(unittest.TestCase):
         self.assertEqual(D.leggi_data_validita(g, "999"), "")
 
 
+class TestNomeFileConCaratteriSpeciali(unittest.TestCase):
+    """Anche qui l'URI "file:...?mode=ro": senza escaping '%' e '?' nel
+    percorso aprivano un altro file (o nessuno) in silenzio."""
+
+    def test_cancelletto_nel_nome(self):
+        # '#' inizia il FRAMMENTO dell'URI: "a#b.gpkg" apriva "a" in
+        # silenzio, e in sola lettura il risultato era un database vuoto
+        # senza nessun errore - il comune spariva senza una riga di log.
+        percorso = os.path.join(tempfile.mkdtemp(), "a#b.gpkg")
+        con = sqlite3.connect(percorso)
+        con.execute("CREATE TABLE confini_comunali_comune (nome TEXT)")
+        con.execute("INSERT INTO confini_comunali_comune VALUES ('Giubiasco')")
+        con.commit()
+        con.close()
+        self.assertEqual(D.leggi_comuni(percorso), ["Giubiasco"])
+
+    def test_percentuale_nel_nome(self):
+        cartella = tempfile.mkdtemp()
+        # L'esca: il file che la decodifica %20 aprirebbe al posto nostro.
+        esca = os.path.join(cartella, "a b.gpkg")
+        con = sqlite3.connect(esca)
+        con.execute("CREATE TABLE confini_comunali_comune (nome TEXT)")
+        con.execute("INSERT INTO confini_comunali_comune VALUES ('SBAGLIATO')")
+        con.commit()
+        con.close()
+        giusto = os.path.join(cartella, "a%20b.gpkg")
+        con = sqlite3.connect(giusto)
+        con.execute("CREATE TABLE confini_comunali_comune (nome TEXT)")
+        con.execute("INSERT INTO confini_comunali_comune VALUES ('Giubiasco')")
+        con.commit()
+        con.close()
+        self.assertEqual(D.leggi_comuni(giusto), ["Giubiasco"])
+
+    @unittest.skipIf(os.name == "nt",
+                     "il '?' non e' ammesso nei nomi di file su Windows")
+    def test_punto_interrogativo_nel_nome(self):
+        giusto = os.path.join(tempfile.mkdtemp(), "dati?.gpkg")
+        con = sqlite3.connect(giusto)
+        con.execute("CREATE TABLE confini_comunali_comune (nome TEXT)")
+        con.execute("INSERT INTO confini_comunali_comune VALUES ('Giubiasco')")
+        con.commit()
+        con.close()
+        self.assertEqual(D.leggi_comuni(giusto), ["Giubiasco"])
+
+
 if __name__ == "__main__":
     risultato = unittest.main(exit=False, verbosity=2)
     sys.exit(0 if risultato.result.wasSuccessful() else 1)
