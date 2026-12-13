@@ -11,6 +11,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+from html import escape
 from pathlib import Path
 from datetime import datetime
 
@@ -19,13 +20,13 @@ from qgis.PyQt.QtWidgets import (
     QTextEdit, QLabel, QGroupBox, QMessageBox, QAction, QCheckBox, QGridLayout,
     QComboBox, QDoubleSpinBox, QDateEdit, QTabWidget, QProgressBar, QWidget,
     QSlider, QTableWidget, QTableWidgetItem, QAbstractItemView, QListWidget,
-    QListWidgetItem, QApplication, QFrame
+    QListWidgetItem, QApplication, QFrame, QScrollArea, QToolButton
 )
 from qgis.PyQt.QtCore import (QThread, pyqtSignal, QPointF, QRectF, QDate,
                               QTimer, Qt)
 from qgis.PyQt.QtGui import (QIcon, QColor, QFont, QTextCursor, QPalette,
-                             QTextCharFormat, QCursor)
-from qgis.gui import QgsMapTool
+                             QTextCharFormat, QCursor, QFontDatabase)
+from qgis.gui import QgsMapTool, QgsCollapsibleGroupBox
 # NB: le classi di simbologia (QgsSimpleFillSymbolLayer, QgsFontMarkerSymbolLayer,
 # QgsFillSymbol, ...) non compaiono piu' qui: sono passate a simbologia.py e a
 # stili.py insieme al codice che le usa.
@@ -257,14 +258,23 @@ class JavaWorker(QThread):
 # ==================================================================================================================
 # 4. DASHBOARD UI
 # ==================================================================================================================
-# Stile dei pulsanti di avvio. Il colore di fondo e' il segnaposto %s; il ramo
-# :disabled serve perche' i pulsanti ora si spengono da soli finche' i campi
-# non sono a posto, e uno stile a colore fisso non lo farebbe vedere.
-_STILE_PULSANTE = (
-    "QPushButton { background-color: %s; color: white; font-weight: bold; "
-    "padding: 10px; border-radius: 4px; }"
-    "QPushButton:disabled { background-color: #757575; color: #E0E0E0; }"
-)
+def _sezione(titolo, nome, chiusa):
+    """Gruppo QGIS con freccia Qt anche se il tema non fornisce icone."""
+    gruppo = QgsCollapsibleGroupBox(titolo)
+    gruppo.setObjectName(nome)
+    gruppo.setSaveCollapsedState(False)
+    gruppo.setCollapsed(chiusa)
+    pulsante = gruppo.findChild(QToolButton, "collapseButton")
+    if pulsante is not None:
+        pulsante.setAccessibleName(titolo)
+        if pulsante.icon().isNull():
+            def freccia(ridotto):
+                pulsante.setArrowType(Qt.ArrowType.RightArrow if ridotto
+                                     else Qt.ArrowType.DownArrow)
+
+            gruppo.collapsedStateChanged.connect(freccia)
+            freccia(chiusa)
+    return gruppo
 
 
 def _vivo(oggetto):
@@ -718,7 +728,8 @@ class TIDashboardDialog(StiliMixin, QDialog):
     def __init__(self, parent=None, iface=None):
         super().__init__(parent)
         self.setWindowTitle("%s %s" % (NOME_PLUGIN, _versione_dichiarata()))
-        self.resize(900, 900)
+        area = self.screen().availableGeometry()
+        self.resize(min(900, int(area.width() * .92)), min(800, int(area.height() * .9)))
         # iface di QGIS passato dal plugin (niente import globale da qgis.utils):
         # opzionale perche' i test istanziano la dialog con __new__ senza
         # __init__ - ogni uso deve quindi passare da getattr(self, "_iface", None).
@@ -786,13 +797,14 @@ class TIDashboardDialog(StiliMixin, QDialog):
         self.combo_product.currentIndexChanged.connect(self.on_product_changed)
         prod_layout.addWidget(self.combo_product)
         prod_layout.addStretch()
+        self.lbl_comune_attivo = QLabel("Comune attivo:")
+        self.lbl_comune_attivo.setBuddy(self.combo_comune)
+        prod_layout.addWidget(self.lbl_comune_attivo)
+        prod_layout.addWidget(self.combo_comune, 1)
+        self.combo_comune.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         layout.addLayout(prod_layout)
 
-        # Le tre fasi stanno su SCHEDE, non piu' impilate in una colonna sola:
-        # in colonna, su uno schermo da portatile, la console si riduceva a due
-        # righe e la sezione planimetria finiva sotto il bordo della finestra
-        # (nessuna QScrollArea). Le schede danno a ogni fase l'altezza piena e
-        # lasciano la console sempre visibile sotto.
         self.schede = QTabWidget()
 
         # --- 0. Ambiente --------------------------------------------------
@@ -802,7 +814,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
         # da un errore di processo. Qui si vede tutto prima di cominciare.
         # ili2gpkg sta QUI e non nella scheda 1 perche' e' configurazione -
         # si sceglie una volta e resta - non un dato del singolo lavoro.
-        group_amb = QGroupBox("0. Ambiente (si configura una volta sola)")
+        group_amb = QGroupBox("Requisiti")
         layout_amb = QVBoxLayout()
 
         self.txt_jar = QLineEdit()
@@ -817,8 +829,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
                                   ("modello", "Modello INTERLIS")):
             layout_amb.addLayout(self._riga_ambiente(chiave, etichetta))
 
-        self.btn_verifica = QPushButton("🔍 VERIFICA AMBIENTE")
-        self.btn_verifica.setStyleSheet(_STILE_PULSANTE % "#455A64")
+        self.btn_verifica = QPushButton("Verifica ambiente")
         self.btn_verifica.clicked.connect(self.verifica_ambiente)
         layout_amb.addWidget(self.btn_verifica)
 
@@ -832,7 +843,6 @@ class TIDashboardDialog(StiliMixin, QDialog):
         #    ufficiale" - cioe' proprio l'ITF che serve qui. Il "7_mn95" nel
         #    parametro corrisponde al modello MD01MUTI7MN95 in dotazione.
         aiuto = QLabel(
-            'Dove si trovano le cose:<br>'
             '• <b>File ITF</b> — è la consegna della misurazione ufficiale, non '
             'si produce con questo plugin. Per il Ticino: '
             '<a href="https://data.geo.ti.ch/?p=ti_mu_version1_7_mn95">'
@@ -849,15 +859,16 @@ class TIDashboardDialog(StiliMixin, QDialog):
             '<a href="https://www.cadastre.ch">cadastre.ch</a>')
         aiuto.setWordWrap(True)
         aiuto.setOpenExternalLinks(True)
-        aiuto.setStyleSheet("color: #757575;")
-        layout_amb.addWidget(aiuto)
+        self.guida = _sezione("Dove trovare dati e programmi", "TIDashboardGuida", chiusa=True)
+        QVBoxLayout(self.guida).addWidget(aiuto)
+        layout_amb.addWidget(self.guida)
 
         layout_amb.addStretch()
         group_amb.setLayout(layout_amb)
         self.pagina_ambiente = self._in_scheda(group_amb)
         self.schede.addTab(self.pagina_ambiente, "0. Ambiente")
 
-        group_import = QGroupBox("1. Importazione Dati (ITF -> GeoPackage)")
+        group_import = QGroupBox("Da INTERLIS a GeoPackage")
         layout_import = QVBoxLayout()
 
         self.txt_itf = QLineEdit()
@@ -868,7 +879,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
         # portale cantonale pubblica un archivio per comune, e prenderlo dal
         # plugin evita sia di sbagliare comune sia di finire per errore sul
         # modello federale di geodienste.ch, che e' un modello diverso.
-        self._btn_scarica_mu = QPushButton("⬇️ Cantone...")
+        self._btn_scarica_mu = QPushButton("Scarica dal Cantone…")
         self._btn_scarica_mu.setToolTip(
             "Scarica l'ITF ufficiale di un comune da data.geo.ti.ch\n"
             "(modello cantonale %s)" % _scarica_mu.MODELLO_ATTESO)
@@ -881,7 +892,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
         # senza risposta proprio quando serviva.
         self.lbl_inventario = QLabel()
         self.lbl_inventario.setWordWrap(True)
-        self.lbl_inventario.setStyleSheet("color: #9E9E9E;")
+        self.lbl_inventario.setTextFormat(Qt.TextFormat.RichText)
         self.lbl_inventario.setVisible(False)
         layout_import.addWidget(self.lbl_inventario)
 
@@ -960,28 +971,23 @@ class TIDashboardDialog(StiliMixin, QDialog):
                        self.chk_sql_null, self.chk_sql_text):
             spunta.toggled.connect(lambda _s=None: self._aggiorna_tolleranze())
 
-        self.btn_import = QPushButton("▶ ELABORA IMPORTAZIONE INTERLIS")
-        # Le regole vanno scritte con il selettore QPushButton e non come
-        # dichiarazioni nude: senza il ramo :disabled il pulsante restava
-        # verde acceso anche da spento, quindi sembrava premibile.
-        self.btn_import.setStyleSheet(_STILE_PULSANTE % "#2E7D32")
+        azioni_import = QHBoxLayout()
+        self.btn_import = QPushButton("Importa file ITF")
         self.btn_import.clicked.connect(self.run_import)
-        layout_import.addWidget(self.btn_import)
-
-        # L'archivio e' cantonale: 106 comuni uno alla volta non li carica
-        # nessuno. Colore piu' spento del pulsante sopra perche' quello resta
-        # il gesto normale - un ITF per volta - e questo e' l'eccezione.
-        self.btn_cartella = QPushButton("📦 Importa una CARTELLA di file .itf")
-        self.btn_cartella.setStyleSheet(_STILE_PULSANTE % "#00695C")
+        azioni_import.addWidget(self.btn_import)
+        self.btn_cartella = QPushButton("Importa cartella…")
         self.btn_cartella.setToolTip(
             "Importa tutti i file .itf di una cartella nello stesso archivio, "
             "un comune per volta.\n\nI comuni gia' presenti si saltano: se il "
             "giro si interrompe, rilanciandolo riprende da dove si era "
             "fermato invece di ricominciare.")
         self.btn_cartella.clicked.connect(self.importa_cartella)
-        layout_import.addWidget(self.btn_cartella)
+        azioni_import.addWidget(self.btn_cartella)
+        layout_import.addLayout(azioni_import)
 
         self.lbl_esito_import = QLabel()
+        self.lbl_esito_import.setWordWrap(True)
+        self.lbl_esito_import.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_esito_import.setStyleSheet("color: %s;" % self._rosso_avviso())
         layout_import.addWidget(self.lbl_esito_import)
 
@@ -1006,7 +1012,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
         self.lbl_stato_archivio.setTextFormat(Qt.TextFormat.RichText)
         riga_svuota.addWidget(self.lbl_stato_archivio)
         riga_svuota.addStretch()
-        self.btn_svuota = QPushButton("Butta l'archivio")
+        self.btn_svuota = QPushButton("Elimina archivio…")
         self.btn_svuota.setStyleSheet(
             "QPushButton { color: %s; border: 1px solid %s; border-radius: 3px;"
             " padding: 4px 12px; background: transparent; }"
@@ -1022,7 +1028,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
         self.pagina_import = self._in_scheda(group_import)
         self.schede.addTab(self.pagina_import, "1. Importazione")
 
-        group_geobau = QGroupBox("2. Conversione DXF (av2geobau)")
+        group_geobau = QGroupBox("Da INTERLIS a DXF")
         layout_geobau = QVBoxLayout()
         # Il traduttore DXF e' quello IN DOTAZIONE al plugin: e' una versione
         # nostra, allineata al modello ticinese, e usarne un'altra produrrebbe
@@ -1048,21 +1054,23 @@ class TIDashboardDialog(StiliMixin, QDialog):
                                         "ITF files (*.itf)", False, "dxf")
         layout_geobau.addLayout(riga_itf)
         self.chk_itf_diverso = QCheckBox(
-            "Convertire un file ITF diverso da quello importato")
+            "Usa un altro file ITF")
         self.chk_itf_diverso.toggled.connect(self._sblocca_itf_dxf)
         layout_geobau.addWidget(self.chk_itf_diverso)
         # Il pulsante "Sfoglia..." della riga e' l'ultimo widget aggiunto:
         # senza la spunta non ha nulla da fare.
         self._btn_sfoglia_itf_dxf = riga_itf.itemAt(riga_itf.count() - 1).widget()
         self._btn_sfoglia_itf_dxf.setEnabled(False)
+        self._btn_sfoglia_itf_dxf.hide()
         self.txt_geobau_dxf = QLineEdit()
         self.txt_geobau_dxf.setPlaceholderText("Salva il DXF come...")
         layout_geobau.addLayout(self.create_file_row("Output DXF:", self.txt_geobau_dxf, "DXF (*.dxf)", True, "dxf"))
-        self.btn_geobau = QPushButton("▶ ESPORTAZIONE DXF")
-        self.btn_geobau.setStyleSheet(_STILE_PULSANTE % "#1565C0")
+        self.btn_geobau = QPushButton("Esporta DXF")
         self.btn_geobau.clicked.connect(self.run_geobau)
         layout_geobau.addWidget(self.btn_geobau)
         self.lbl_esito_dxf = QLabel()
+        self.lbl_esito_dxf.setWordWrap(True)
+        self.lbl_esito_dxf.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_esito_dxf.setStyleSheet("color: %s;" % self._rosso_avviso())
         layout_geobau.addWidget(self.lbl_esito_dxf)
         layout_geobau.addStretch()
@@ -1071,7 +1079,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
         self.schede.addTab(self.pagina_dxf, "2. Conversione DXF")
 
         # --- 3. Planimetria -------------------------------------------------
-        group_plan = QGroupBox("3. Planimetria (estratto stampabile)")
+        group_plan = QGroupBox("Foglio e cartiglio")
         layout_plan = QVBoxLayout()
         riga_plan = QHBoxLayout()
 
@@ -1104,7 +1112,6 @@ class TIDashboardDialog(StiliMixin, QDialog):
         # I gradi accanto al valore: i gon sono l'unita' della misurazione
         # ufficiale, ma il riscontro visivo che tutti hanno e' in gradi.
         self.lbl_gradi = QLabel()
-        self.lbl_gradi.setStyleSheet("color: #9E9E9E;")
         riga_plan.addWidget(self.lbl_gradi)
         layout_plan.addLayout(riga_plan)
 
@@ -1137,6 +1144,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
         # punto in cui si decide l'intestazione - chi guarda la planimetria
         # deve poter leggere a chi sara' intestata senza risalire con gli occhi.
         self.lbl_comune_piano = QLabel()
+        self.lbl_comune_piano.setWordWrap(True)
         self.lbl_comune_piano.setTextFormat(Qt.TextFormat.RichText)
         self.lbl_comune_piano.setToolTip(
             "Si cambia dalla barra in cima alla finestra.")
@@ -1176,7 +1184,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
         # Trovare un fondo scorrendo la mappa e' impraticabile: un comune ne
         # ha migliaia. La ricerca sta qui, nella scheda della planimetria,
         # perche' e' li' che serve - si cerca un fondo per centrarci il foglio.
-        gruppo_cerca = QGroupBox("Cerca fondo")
+        gruppo_cerca = _sezione("Centro del foglio · Fondo o coordinate", "TIDashboardCentro", chiusa=False)
         layout_cerca = QVBoxLayout()
 
         riga_cerca = QHBoxLayout()
@@ -1213,7 +1221,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
             "Gli oggetti in progetto restano sempre esclusi: non sono fondi "
             "esistenti e il piano non li rappresenta (cap. 1.5.3).")
         riga_cerca2.addWidget(self.chk_solo_in_vigore)
-        self.btn_cerca_fondo = QPushButton("🔎 CERCA")
+        self.btn_cerca_fondo = QPushButton("Cerca fondo")
         self.btn_cerca_fondo.clicked.connect(self.cerca_fondo)
         riga_cerca2.addWidget(self.btn_cerca_fondo)
         layout_cerca.addLayout(riga_cerca2)
@@ -1234,7 +1242,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
         self.txt_coordinate.returnPressed.connect(self.centra_su_coordinate)
         self.txt_coordinate.textChanged.connect(self._anteprima_coordinate)
         riga_coord.addWidget(self.txt_coordinate)
-        self.btn_coordinate = QPushButton("🎯 Centra qui")
+        self.btn_coordinate = QPushButton("Centra qui")
         self.btn_coordinate.setEnabled(False)
         self.btn_coordinate.clicked.connect(self.centra_su_coordinate)
         riga_coord.addWidget(self.btn_coordinate)
@@ -1242,7 +1250,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
 
         self.lbl_coordinate = QLabel()
         self.lbl_coordinate.setWordWrap(True)
-        self.lbl_coordinate.setStyleSheet("color: #9E9E9E;")
+        self.lbl_coordinate.setTextFormat(Qt.TextFormat.PlainText)
         layout_cerca.addWidget(self.lbl_coordinate)
 
         self.lbl_esito_fondo = QLabel()
@@ -1266,10 +1274,10 @@ class TIDashboardDialog(StiliMixin, QDialog):
         self.riga_azioni_fondo = QWidget()
         riga_azioni = QHBoxLayout(self.riga_azioni_fondo)
         riga_azioni.setContentsMargins(0, 0, 0, 0)
-        self.btn_zoom_fondo = QPushButton("🔍 Zoom sulla mappa")
+        self.btn_zoom_fondo = QPushButton("Zoom sulla mappa")
         self.btn_zoom_fondo.clicked.connect(self.zoom_sul_fondo)
         riga_azioni.addWidget(self.btn_zoom_fondo)
-        self.btn_centra_fondo = QPushButton("🎯 Usa come centro della planimetria")
+        self.btn_centra_fondo = QPushButton("Centra sul fondo")
         self.btn_centra_fondo.clicked.connect(self.centra_planimetria_sul_fondo)
         riga_azioni.addWidget(self.btn_centra_fondo)
         self.riga_azioni_fondo.setVisible(False)
@@ -1291,10 +1299,11 @@ class TIDashboardDialog(StiliMixin, QDialog):
         self.btn_sgancia_centro.clicked.connect(self.sgancia_centro)
         self.btn_sgancia_centro.setVisible(False)
         riga_centro.addWidget(self.btn_sgancia_centro)
-        layout_cerca.addLayout(riga_centro)
+
 
         gruppo_cerca.setLayout(layout_cerca)
         layout_plan.addWidget(gruppo_cerca)
+        layout_plan.addLayout(riga_centro)
         self._risultati_fondo = []
         self._centro_da_fondo = None
         self._fondo_ancorato = None
@@ -1302,22 +1311,24 @@ class TIDashboardDialog(StiliMixin, QDialog):
 
         # Anteprima dell'ingombro: senza, formato, scala e rotazione si
         # scelgono alla cieca e il risultato si vede solo a layout creato.
-        self.chk_ingombro = QCheckBox("Mostra sulla mappa l'ingombro del foglio")
+        self.chk_ingombro = QCheckBox("Mostra ingombro sulla mappa")
         self.chk_ingombro.setToolTip(
             "Disegna sul canvas il rettangolo di terreno che finira' sul foglio, "
             "seguendo formato, scala, rotazione e centro della vista")
         self.chk_ingombro.toggled.connect(self._aggiorna_ingombro)
-        layout_plan.addWidget(self.chk_ingombro)
+        anteprima = QHBoxLayout()
+        anteprima.addWidget(self.chk_ingombro)
 
         # Trascinare il foglio invece di spostare la mappa. Il verso naturale
         # e' questo: si muove la cosa da posizionare, non tutto il resto.
-        self.chk_trascina = QCheckBox("Sposta il foglio trascinandolo sulla mappa")
+        self.chk_trascina = QCheckBox("Trascina il foglio sulla mappa")
         self.chk_trascina.setToolTip(
             "Afferra il rettangolo dall'interno e portalo dove serve. Il colore "
             "dice se il fondo agganciato ci sta ancora: verde dentro, arancione "
             "a filo di cornice, rosso fuori.")
         self.chk_trascina.toggled.connect(self._attiva_trascinamento)
-        layout_plan.addWidget(self.chk_trascina)
+        anteprima.addWidget(self.chk_trascina)
+        layout_plan.addLayout(anteprima)
         for controllo in (self.combo_formato, self.combo_scala):
             controllo.currentIndexChanged.connect(self._aggiorna_ingombro)
         self.spin_rotazione.valueChanged.connect(self._aggiorna_ingombro)
@@ -1355,14 +1366,14 @@ class TIDashboardDialog(StiliMixin, QDialog):
         self.combo_scala.currentIndexChanged.connect(self._aggiorna_nota_fattore)
         self._aggiorna_nota_fattore()
 
-        self.btn_planimetria = QPushButton("\U0001F4D0 CREA PLANIMETRIA")
-        self.btn_planimetria.setStyleSheet(_STILE_PULSANTE % "#00695C")
+        azioni_piano = QHBoxLayout()
+        self.btn_planimetria = QPushButton("Crea planimetria")
         self.btn_planimetria.clicked.connect(self.run_planimetria)
-        layout_plan.addWidget(self.btn_planimetria)
-
-        self.btn_planimetria_pdf = QPushButton("\U0001F4C4 ESPORTA PLANIMETRIA IN PDF")
+        azioni_piano.addWidget(self.btn_planimetria)
+        self.btn_planimetria_pdf = QPushButton("Esporta PDF…")
         self.btn_planimetria_pdf.clicked.connect(self.run_planimetria_pdf)
-        layout_plan.addWidget(self.btn_planimetria_pdf)
+        azioni_piano.addWidget(self.btn_planimetria_pdf)
+        layout_plan.addLayout(azioni_piano)
 
         layout_plan.addStretch()
         group_plan.setLayout(layout_plan)
@@ -1378,34 +1389,37 @@ class TIDashboardDialog(StiliMixin, QDialog):
         # Non sono importazioni: sono cio' che si fa DOPO, quando i dati ci
         # sono e sono stilizzati. Qui sono il soggetto invece che un ripensamento,
         # e c'e' posto per dire a che cosa servono e quando si accendono.
-        group_out = QGroupBox("4. Consegna (dopo l'importazione)")
+        group_out = QWidget()
         layout_out = QVBoxLayout()
 
         # Sempre presenti, non setVisible: comparendo e sparendo al cambio di
         # prodotto facevano saltare tutto il resto della scheda, e sparire un
         # comando non spiega perche' non e' disponibile. Restano al loro posto,
         # spenti, con il motivo nel tooltip e ora anche scritto sotto.
-        self.btn_layout = QPushButton("📐 CREA LAYOUT PB-MU")
-        self.btn_layout.setStyleSheet(_STILE_PULSANTE % "#1565C0")
+        stampa = QGroupBox("Piano di base")
+        layout_stampa = QVBoxLayout(stampa)
+        layout_out.addWidget(stampa)
+        self.btn_layout = QPushButton("Crea layout PB-MU")
         self.btn_layout.clicked.connect(self.create_layout_bp)
-        layout_out.addWidget(self.btn_layout)
+        layout_stampa.addWidget(self.btn_layout)
         self.lbl_perche_layout = QLabel()
         self.lbl_perche_layout.setWordWrap(True)
-        layout_out.addWidget(self.lbl_perche_layout)
+        layout_stampa.addWidget(self.lbl_perche_layout)
         self._aggiorna_pulsante_layout()
 
-        layout_out.addSpacing(14)
+        server = QGroupBox("QGIS Server")
+        layout_server = QVBoxLayout(server)
+        layout_out.addWidget(server)
 
         # "Consegna", non "WebGIS": quello che esce di qui e' una cartella da
         # copiare su un server, non un sito. Il tooltip dice la cosa che ci si
         # dimentica sempre - che il server non esegue questo plugin.
-        self.btn_consegna = QPushButton("🌐 CONSEGNA PER QGIS SERVER")
-        self.btn_consegna.setStyleSheet(_STILE_PULSANTE % "#00695C")
+        self.btn_consegna = QPushButton("Prepara cartella di consegna…")
         self.btn_consegna.clicked.connect(self.consegna_qgis_server)
-        layout_out.addWidget(self.btn_consegna)
+        layout_server.addWidget(self.btn_consegna)
         self.lbl_perche_consegna = QLabel()
         self.lbl_perche_consegna.setWordWrap(True)
-        layout_out.addWidget(self.lbl_perche_consegna)
+        layout_server.addWidget(self.lbl_perche_consegna)
         self._aggiorna_pulsante_consegna()
 
         layout_out.addStretch()
@@ -1432,6 +1446,8 @@ class TIDashboardDialog(StiliMixin, QDialog):
         self.tab_errori.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows)
         self.tab_errori.setAlternatingRowColors(True)
+        self.tab_errori.setAccessibleName("Violazioni dei vincoli INTERLIS")
+        self.tab_errori.horizontalHeader().setStretchLastSection(True)
         layout_err.addWidget(self.tab_errori)
         group_err.setLayout(layout_err)
         self.pagina_errori = self._in_scheda(group_err)
@@ -1447,9 +1463,13 @@ class TIDashboardDialog(StiliMixin, QDialog):
         self.lbl_percorso.setWordWrap(True)
         self.lbl_percorso.setTextFormat(Qt.TextFormat.RichText)
         self.lbl_percorso.linkActivated.connect(self._vai_al_passo)
-        self.lbl_percorso.setStyleSheet(
-            "padding: 4px; border: 1px solid palette(mid); border-radius: 3px;")
-        layout.addWidget(self.lbl_percorso)
+        self.lbl_percorso.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.lbl_percorso.setAccessibleName("Percorso di lavoro")
+        stato_lavoro = QHBoxLayout()
+        stato_lavoro.addWidget(self.lbl_percorso, 1)
+        self.lbl_conteggio_log = QLabel()
+        stato_lavoro.addWidget(self.lbl_conteggio_log)
+        layout.addLayout(stato_lavoro)
 
         # LA BARRA DELL'ARCHIVIO: che cosa ho aperto, e su quale comune sto
         # lavorando. Sta FUORI dalle schede perche' la risposta a quelle due
@@ -1465,19 +1485,17 @@ class TIDashboardDialog(StiliMixin, QDialog):
         riga_arch.setContentsMargins(10, 6, 10, 6)
         riga_arch.setSpacing(10)
         self.lbl_archivio = QLabel()
+        self.lbl_archivio.setWordWrap(True)
         self.lbl_archivio.setTextFormat(Qt.TextFormat.RichText)
         riga_arch.addWidget(self.lbl_archivio)
         riga_arch.addStretch()
-        self.lbl_comune_attivo = QLabel("Comune attivo:")
-        riga_arch.addWidget(self.lbl_comune_attivo)
-        riga_arch.addWidget(self.combo_comune)
         self.lbl_quale_comune = QLabel()
-        self.lbl_quale_comune.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_quale_comune.setTextFormat(Qt.TextFormat.PlainText)
         riga_arch.addWidget(self.lbl_quale_comune)
         self.barra_archivio.setVisible(False)
         layout.addWidget(self.barra_archivio)
 
-        layout.addWidget(self.schede)
+        layout.addWidget(self.schede, 1)
 
         # Sincronizza ITF/DXF del gruppo 2 con i campi del gruppo 1 (stesso
         # dataset), senza sovrascrivere un valore che l'utente ha gia'
@@ -1507,11 +1525,14 @@ class TIDashboardDialog(StiliMixin, QDialog):
         self.riga_avanzamento = QHBoxLayout()
         self.lbl_fase = QLabel()
         self.lbl_tempo = QLabel()
-        self.lbl_tempo.setStyleSheet("font-family: Consolas, monospace;")
+        self.lbl_fase.setTextFormat(Qt.TextFormat.PlainText)
+        self.lbl_fase.setWordWrap(True)
+        carattere = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        self.lbl_tempo.setFont(carattere)
         self.barra_avanzamento = QProgressBar()
         self.barra_avanzamento.setRange(0, 0)
         self.barra_avanzamento.setTextVisible(False)
-        self.barra_avanzamento.setMaximumHeight(8)
+        self.barra_avanzamento.setAccessibleName("Lavoro in corso")
         self.riga_avanzamento.addWidget(self.lbl_fase)
         self.riga_avanzamento.addWidget(self.barra_avanzamento, 1)
         self.riga_avanzamento.addWidget(self.lbl_tempo)
@@ -1542,38 +1563,32 @@ class TIDashboardDialog(StiliMixin, QDialog):
         # dati sporchi la console e' lunga migliaia di righe e gli avvisi ci si
         # perdono dentro; e per segnalare un problema a qualcun altro serviva
         # selezionare tutto a mano.
+        self.console = _sezione("Registro", "TIDashboardRegistro", chiusa=True)
+        layout_console = QVBoxLayout(self.console)
         riga_console = QHBoxLayout()
-        riga_console.addWidget(QLabel("Console di Esecuzione:"))
         self.chk_solo_problemi = QCheckBox("Solo avvisi ed errori")
         self.chk_solo_problemi.toggled.connect(self._ridisegna_console)
         riga_console.addWidget(self.chk_solo_problemi)
-        self.lbl_conteggio_log = QLabel()
-        self.lbl_conteggio_log.setStyleSheet("color: #9E9E9E;")
-        riga_console.addWidget(self.lbl_conteggio_log)
         riga_console.addStretch()
         for testo, azione in (("Copia", self._copia_log),
                               ("Salva…", self._salva_log),
                               ("Pulisci", self._pulisci_log)):
             b = QPushButton(testo)
-            b.setMaximumWidth(70)
             b.clicked.connect(azione)
             riga_console.addWidget(b)
-        layout.addLayout(riga_console)
+        layout_console.addLayout(riga_console)
 
         self.txt_log = QTextEdit()
         self.txt_log.setReadOnly(True)
-        # Colori presi dal tema, non fissi: la console era sempre nera con
-        # testo verde, quindi in QGIS chiaro restava un riquadro nero in mezzo
-        # a un'interfaccia chiara, e il verde acceso era faticoso da leggere a
-        # lungo. Il carattere a spaziatura fissa resta: serve, le colonne dei
-        # log di ili2gpkg si leggono solo cosi'.
-        fondo, testo = ("#1e1e1e", "#d4d4d4") if self._tema_scuro() else ("#fafafa", "#202020")
-        self.txt_log.setStyleSheet(
-            "background-color: %s; color: %s; font-family: Consolas, monospace; "
-            "font-size: 11px;" % (fondo, testo))
-        layout.addWidget(self.txt_log)
+        self.txt_log.setFont(carattere)
+        self.txt_log.setAccessibleName("Messaggi di esecuzione")
+        layout_console.addWidget(self.txt_log)
+        layout.addWidget(self.console)
 
         self.setLayout(layout)
+        # Invio nei campi di ricerca non deve anche avviare un altro lavoro.
+        for pulsante in self.findChildren(QPushButton):
+            pulsante.setAutoDefault(False)
 
         # Trascinamento dei file sulla finestra. Le QLineEdit accettano i
         # rilasci PER CONTO LORO e ci scriverebbero dentro il testo dell'url
@@ -1601,6 +1616,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
         # sessione precedente: il titolo e l'avviso vanno scritti su quello
         # stato, non su quello iniziale.
         self._aggiorna_tolleranze()
+        self._aggiorna_pulsante_svuota()
         self._aggiorna_barra_archivio()
 
         # La verifica si esegue SEMPRE all'apertura, non solo al primo avvio:
@@ -1618,12 +1634,11 @@ class TIDashboardDialog(StiliMixin, QDialog):
             self.schede.setCurrentIndex(self.schede.indexOf(self.pagina_ambiente))
 
     def _in_scheda(self, widget):
-        """Impacchetta un QGroupBox in una scheda con un po' di margine."""
-        pagina = QWidget()
-        contenitore = QVBoxLayout()
-        contenitore.setContentsMargins(6, 8, 6, 6)
-        contenitore.addWidget(widget)
-        pagina.setLayout(contenitore)
+        """Lascia intestazione e stato visibili anche su schermi piccoli."""
+        pagina = QScrollArea()
+        pagina.setFrameShape(QFrame.Shape.NoFrame)
+        pagina.setWidgetResizable(True)
+        pagina.setWidget(widget)
         return pagina
 
     def on_product_changed(self, index):
@@ -1754,9 +1769,8 @@ class TIDashboardDialog(StiliMixin, QDialog):
         if etichetta is None:
             return
         etichetta.setText("" if attivo else
-                          "<span style='color:#9E9E9E;'>Scegli il prodotto "
-                          "<b>Piano di base (PB-MU)</b> in cima alla finestra "
-                          "per abilitarlo.</span>")
+                          "Seleziona Piano di base (PB-MU) nel campo Prodotto.")
+        etichetta.setVisible(not attivo)
 
     def _maiuscolo_localita(self):
         """La spunta e' accesa? Falso se la spunta non c'e' proprio.
@@ -1830,10 +1844,8 @@ class TIDashboardDialog(StiliMixin, QDialog):
         if etichetta is None:
             return
         etichetta.setText(
-            "<span style='color:#9E9E9E;'>Scrive una cartella con progetto, "
-            "dati, font e simboli, da copiare sul server.</span>" if attivo else
-            "<span style='color:#9E9E9E;'>Disponibile dopo un'importazione "
-            "riuscita: non c'è ancora niente da consegnare.</span>")
+            "Copia la cartella sul server e installa i font sulla macchina."
+            if attivo else "Importa i dati per preparare progetto, dati, font e simboli.")
 
     def create_file_row(self, label_text, line_edit, filter_str, is_save, scheda=None):
         row = QHBoxLayout()
@@ -1843,6 +1855,9 @@ class TIDashboardDialog(StiliMixin, QDialog):
         else:
             btn.clicked.connect(lambda: self.browse_open_file(line_edit, filter_str))
         lbl = QLabel(label_text)
+        lbl.setBuddy(line_edit)
+        line_edit.setAccessibleName(label_text.rstrip(":"))
+        btn.setAccessibleName("Sfoglia " + line_edit.accessibleName())
         lbl.setMinimumWidth(110)
         row.addWidget(lbl)
         row.addWidget(line_edit)
@@ -2108,17 +2123,9 @@ class TIDashboardDialog(StiliMixin, QDialog):
         pezzi = []
         for chiave, titolo, _pagina, _campo in self._passi_percorso():
             fatto, motivo = stato.get(chiave, (False, ""))
-            if fatto:
-                colore, coda = self._verde_ok(), " ✔"
-            elif motivo:
-                colore, coda = "#E65100", " (%s)" % motivo
-            else:
-                colore, coda = "#9E9E9E", ""
-            pezzi.append(
-                "<a href='%s' style='color:%s; text-decoration:none;'>%s%s</a>"
-                % (chiave, colore, titolo, coda))
-        self.lbl_percorso.setText(
-            "<span style='color:#9E9E9E;'> → </span>".join(pezzi))
+            coda = " ✔" if fatto else (" (%s)" % motivo if motivo else "")
+            pezzi.append("<a href='%s'>%s%s</a>" % (chiave, titolo, coda))
+        self.lbl_percorso.setText(" → ".join(pezzi))
 
     def _vai_al_passo(self, chiave):
         """Porta alla scheda del passo e, se e' fermo per un campo, mette il
@@ -2133,17 +2140,9 @@ class TIDashboardDialog(StiliMixin, QDialog):
             fatto, motivo = self._stato_passi().get(chiave, (False, ""))
             if campo is not None and not fatto and motivo:
                 campo.setFocus()
-                self._lampeggia(campo)
+                if pagina.isAncestorOf(campo):
+                    pagina.ensureWidgetVisible(campo)
             return
-
-    def _lampeggia(self, widget):
-        """Bordo rosso temporaneo sul campo che blocca il passo. Il tempo di
-        ripristino e' l'unico modo per non lasciare il campo rosso per sempre
-        una volta corretto."""
-        precedente = widget.styleSheet()
-        widget.setStyleSheet(precedente + "; border: 2px solid %s;"
-                             % self._rosso_avviso())
-        QTimer.singleShot(1500, lambda: widget.setStyleSheet(precedente))
 
     def _segna_passo(self, chiave):
         self._passi_fatti.add(chiave)
@@ -2161,7 +2160,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
         nome.setMinimumWidth(130)
         riga.addWidget(nome)
         esito = QLabel("da verificare")
-        esito.setStyleSheet("color: #9E9E9E;")
+        esito.setTextFormat(Qt.TextFormat.PlainText)
         esito.setWordWrap(True)
         riga.addWidget(esito, 1)
         self._spie_ambiente[chiave] = (spia, esito)
@@ -2383,7 +2382,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
             problemi = mancanti[scheda]
             pulsante.setEnabled(not problemi and not occupato)
             if problemi:
-                etichetta.setText("%d campo/i da sistemare: %s"
+                etichetta.setText("Campi da sistemare (%d): %s"
                                   % (len(problemi), "; ".join(sorted(set(problemi)))))
             else:
                 etichetta.setText("")
@@ -2517,7 +2516,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
 
         attive = len(self._parametri_tolleranza())
         if not self.group_adv.isChecked():
-            self.group_adv.setTitle("Tolleranza errori — nessuna (dati puliti)")
+            self.group_adv.setTitle("Tolleranza errori — nessuna deroga")
         elif attive:
             self.group_adv.setTitle(
                 "Tolleranza errori — %d attiv%s"
@@ -2525,6 +2524,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
         else:
             self.group_adv.setTitle("Tolleranza errori — nessuna scelta")
 
+        self.lbl_tolleranze.setVisible(bool(attive))
         if not attive:
             self.lbl_tolleranze.setText("")
             return
@@ -2556,14 +2556,14 @@ class TIDashboardDialog(StiliMixin, QDialog):
 
         if d is None or not d.e_archivio:
             self.barra_archivio.setVisible(False)
-            self._aggiorna_eco_comune(None, 0)
+            self._aggiorna_eco_comune(self.combo_comune.currentText().strip(), 0)
             return
 
         nome_file = os.path.basename(d.percorso)
         self.lbl_archivio.setText(
             "Archivio: <b>%s</b> <span style='color:#9E9E9E;'>&nbsp;%s&nbsp;·&nbsp;"
             "%.1f MB</span>"
-            % (nome_file,
+            % (escape(nome_file),
                "1 comune" if d.quanti == 1 else "%d comuni" % d.quanti,
                d.dimensione / 1048576.0))
         self.lbl_archivio.setToolTip(d.percorso)
@@ -2582,7 +2582,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
         coerenti = self.combo_comune.count() == d.quanti
         if d.quanti > 1 and indice >= 0 and coerenti:
             self.lbl_quale_comune.setText(
-                "<span style='color:#9E9E9E;'>%d di %d</span>"
+                "%d di %d"
                 % (indice + 1, d.quanti))
         else:
             self.lbl_quale_comune.setText("")
@@ -2602,7 +2602,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
                 " <span style='color:#9E9E9E;'>(uno dei %d dell'archivio)</span>"
                 % quanti)
         self.lbl_comune_piano.setText(
-            "Il piano sara' intestato a <b>%s</b>%s" % (nome, coda))
+            "Il piano sarà intestato a <b>%s</b>%s" % (escape(nome), coda))
 
     def _numero_comune_attivo(self, percorso=None):
         """Il numero del comune scelto, o None.
@@ -2952,7 +2952,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
             return QColor(self._rosso_avviso())
         if livello == "avviso":
             return QColor("#FFB74D" if self._tema_scuro() else "#E65100")
-        return QColor("#d4d4d4" if self._tema_scuro() else "#202020")
+        return None  # Il formato senza colore segue la palette del registro.
 
     def _scrivi_riga(self, msg, livello):
         """Scrive una riga colorata secondo la gravita'.
@@ -2968,7 +2968,9 @@ class TIDashboardDialog(StiliMixin, QDialog):
         cursore = self.txt_log.textCursor()
         cursore.movePosition(QTextCursor.MoveOperation.End)
         formato = QTextCharFormat()
-        formato.setForeground(self._colore_livello(livello))
+        colore = self._colore_livello(livello)
+        if colore is not None:
+            formato.setForeground(colore)
         cursore.setCharFormat(formato)
         cursore.insertText(msg + "\n")
         self.txt_log.setTextCursor(cursore)
@@ -2997,7 +2999,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
         avvisi = sum(1 for _m, l in self._righe_log if l == "avviso")
         errori = sum(1 for _m, l in self._righe_log if l == "errore")
         self.lbl_conteggio_log.setText(
-            "" if not (avvisi or errori) else "%d avvisi, %d errori" % (avvisi, errori))
+            "" if not (avvisi or errori) else "Avvisi: %d · Errori: %d" % (avvisi, errori))
 
     def _copia_log(self):
         from qgis.PyQt.QtWidgets import QApplication
@@ -3195,9 +3197,9 @@ class TIDashboardDialog(StiliMixin, QDialog):
         if classi is None:
             # Non e' un errore dell'utente: l'importazione puo' andare
             # benissimo anche se questa lettura rapida non riesce.
-            self.lbl_inventario.setText("Contenuto non leggibile in anteprima (%s)" % errore)
+            self.lbl_inventario.setText("Contenuto non leggibile in anteprima (%s)" % escape(str(errore)))
             return
-        testo = _inventario.riassunto(classi, totale)
+        testo = escape(_inventario.riassunto(classi, totale), quote=False)
         assenti = _inventario.mancanti(classi)
         if assenti:
             testo += ("<br><span style='color:#E65100'>Mancano: %s</span>"
@@ -3208,11 +3210,11 @@ class TIDashboardDialog(StiliMixin, QDialog):
         esito, trovato = _modello.controlla_itf(percorso)
         if esito == _modello.OK:
             testo += ("<br><span style='color:%s'>Modello %s ✔</span>"
-                      % (self._verde_ok(), trovato))
+                      % (self._verde_ok(), escape(trovato)))
         else:
             testo += ("<br><span style='color:%s'>%s</span>"
                       % (self._rosso_avviso(),
-                         _modello.spiega(esito, trovato, "questo ITF")))
+                         escape(_modello.spiega(esito, trovato, "questo ITF"))))
         self.lbl_inventario.setText(testo)
         self._registra_modello(percorso, esito, trovato)
         self.log("   📦 %s" % _inventario.riassunto(classi, totale, quante_in_testa=5))
@@ -3662,7 +3664,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
             self.btn_svuota.setToolTip(d.motivo or "Nessun archivio indicato.")
             if etichetta is not None:
                 etichetta.setText("<span style='color:#9E9E9E;'>Nessun "
-                                  "archivio da buttare.</span>")
+                                  "archivio da eliminare.</span>")
 
     def _avvia_prossimo_della_coda(self):
         """Prende il primo Lavoro rimasto e lo avvia."""
@@ -4805,7 +4807,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
         colore = (self._rosso_avviso() if errore
                   else "#E65100" if avviso else self._verde_ok())
         self.lbl_esito_fondo.setText("<span style='color:%s'>%s</span>"
-                                     % (colore, testo))
+                                     % (colore, escape(testo)))
 
     def _fondo_scelto(self):
         riga = self.lista_fondi.currentRow()
@@ -5030,7 +5032,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
             self._etichetta_centro = etichetta
         testo = ("<span style='color:#E65100'>Centro del foglio agganciato al "
                  "%s: la vista della mappa non lo sposta.</span>"
-                 % getattr(self, "_etichetta_centro", "fondo scelto")) if fissato else ""
+                 % escape(getattr(self, "_etichetta_centro", "fondo scelto"))) if fissato else ""
         self.lbl_centro_fissato.setText(testo)
         self.lbl_centro_fissato.setVisible(bool(testo))
         if hasattr(self, "btn_sgancia_centro"):
@@ -5144,6 +5146,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
         valore vecchio che nessuno si ricorda di aver scritto."""
         self.txt_geobau_itf.setReadOnly(not sbloccato)
         self._btn_sfoglia_itf_dxf.setEnabled(sbloccato)
+        self._btn_sfoglia_itf_dxf.setVisible(sbloccato)
         self.txt_geobau_itf.setPlaceholderText(
             "Seleziona il file dati .itf..." if sbloccato
             else "Come nella scheda \"1. Importazione\"")

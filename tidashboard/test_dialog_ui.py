@@ -298,7 +298,7 @@ class TestFiltroConsole(unittest.TestCase):
         dlg = self._dialog()
         self.assertEqual([l for _m, l in dlg._righe_log],
                          ["normale", "avviso", "errore"])
-        self.assertEqual(dlg.lbl_conteggio_log.text(), "1 avvisi, 1 errori")
+        self.assertEqual(dlg.lbl_conteggio_log.text(), "Avvisi: 1 · Errori: 1")
 
     def test_il_filtro_nasconde_ma_non_butta_via(self):
         dlg = self._dialog()
@@ -3200,6 +3200,106 @@ class TestModelloAOgniPasso(unittest.TestCase):
         esito, trovato = dlg._modello_di(percorso, e_gpkg=True)
         self.assertEqual(esito, "diverso")
         self.assertEqual(trovato, "MD01MUCH24MN95I")
+
+
+class InterfacciaSemplice(unittest.TestCase):
+    def test_schede_ridimensionabili(self):
+        dlg = TIDashboardDialog()
+        dlg.resize(800, 560)
+        dlg.show()
+        _qgs.processEvents()
+        self.assertLessEqual(dlg.height(), 560)
+        for i in range(dlg.schede.count()):
+            self.assertTrue(dlg.schede.widget(i).widgetResizable())
+        dlg.schede.setCurrentWidget(dlg.pagina_plan)
+        _qgs.processEvents()
+        self.assertGreater(dlg.pagina_plan.verticalScrollBar().maximum(), 0)
+        dlg.hide()
+
+    def test_nessuna_azione_implicita(self):
+        dlg = TIDashboardDialog()
+        self.assertFalse(any(b.autoDefault() for b in dlg.findChildren(QPushButton)))
+        self.assertFalse(dlg.lbl_percorso.openExternalLinks())
+        self.assertTrue(dlg.lbl_percorso.textInteractionFlags()
+                        & Qt.TextInteractionFlag.LinksAccessibleByKeyboard)
+
+    def test_guida_e_requisiti(self):
+        dlg = TIDashboardDialog()
+        self.assertTrue(dlg.guida.isCollapsed())
+        dlg.guida.setCollapsed(False)
+        self.assertFalse(dlg.guida.isCollapsed())
+        for _, esito in dlg._spie_ambiente.values():
+            self.assertEqual(esito.textFormat(), Qt.TextFormat.PlainText)
+
+    def test_importazione_senza_deroghe(self):
+        dlg = TIDashboardDialog()
+        dlg.group_adv.setChecked(False)
+        self.assertFalse(dlg._parametri_tolleranza())
+        self.assertTrue(dlg.lbl_tolleranze.isHidden())
+        self.assertEqual(dlg.lbl_esito_import.textFormat(), Qt.TextFormat.PlainText)
+        self.assertTrue(dlg.txt_ili.isReadOnly())
+
+    def test_comune_manuale_senza_archivio(self):
+        dlg = TIDashboardDialog()
+        dlg.txt_gpkg.clear()
+        self.assertTrue(dlg.combo_comune.isVisibleTo(dlg))
+        dlg.combo_comune.setEditText("<b>A&B</b>")
+        self.assertIn("&lt;b&gt;A&amp;B&lt;/b&gt;", dlg.lbl_comune_piano.text())
+
+    def test_scelta_itf_dxf_esplicita(self):
+        dlg = TIDashboardDialog()
+        for attiva in (False, True, False):
+            dlg.chk_itf_diverso.setChecked(attiva)
+            self.assertEqual(dlg._btn_sfoglia_itf_dxf.isHidden(), not attiva)
+            self.assertEqual(dlg.txt_geobau_itf.isReadOnly(), not attiva)
+        self.assertTrue(dlg.txt_geobau_jar.isReadOnly())
+
+    def test_centro_visibile_anche_a_ricerca_chiusa(self):
+        dlg = TIDashboardDialog()
+        gruppo = dlg.pagina_plan.findChild(cd.QgsCollapsibleGroupBox, "TIDashboardCentro")
+        dlg._centro_da_fondo = (CX, CY)
+        dlg._aggiorna_centro_fissato("<img src=x>")
+        gruppo.setCollapsed(True)
+        self.assertTrue(dlg.btn_sgancia_centro.isVisibleTo(dlg.pagina_plan))
+        self.assertNotIn("<img", dlg.lbl_centro_fissato.text())
+        self.assertEqual([dlg.combo_scala.itemText(i) for i in range(dlg.combo_scala.count())],
+                         ["1:%d" % scala for scala in P.SCALE_UFFICIALI_MU])
+
+    def test_requisiti_consegna_indipendenti(self):
+        dlg = TIDashboardDialog()
+        dlg.combo_product.setCurrentIndex(dlg.combo_product.findData("bp"))
+        self.assertTrue(dlg.btn_layout.isEnabled())
+        self.assertTrue(dlg.lbl_perche_layout.isHidden())
+        self.assertFalse(dlg.btn_consegna.isEnabled())
+        self.assertTrue(dlg.lbl_perche_consegna.text())
+
+    def test_registro_chiuso_conserva_avvisi_e_testo(self):
+        dlg = TIDashboardDialog()
+        dlg._pulisci_log()
+        dlg.console.setCollapsed(True)
+        dlg.log("<b>test</b>", Qgis.Warning)
+        self.assertTrue(dlg.lbl_conteggio_log.isVisibleTo(dlg))
+        dlg.console.setCollapsed(False)
+        self.assertIn("<b>test</b>", dlg.txt_log.toPlainText())
+        dlg._pulisci_log()
+        self.assertEqual(dlg.lbl_conteggio_log.text(), "")
+
+    def test_primo_avvio_e_sezioni(self):
+        dlg = TIDashboardDialog()
+        dlg.txt_gpkg.clear()
+        self.assertFalse(dlg.btn_svuota.isEnabled())
+        self.assertTrue(dlg.lbl_stato_archivio.text())
+        dlg.show()
+        _qgs.processEvents()
+        for gruppo in (dlg.guida, dlg.console):
+            pulsante = gruppo.findChild(cd.QToolButton, "collapseButton")
+            if pulsante is not None:
+                self.assertTrue(not pulsante.icon().isNull()
+                                or pulsante.arrowType() != Qt.ArrowType.NoArrow)
+                chiusa = gruppo.isCollapsed()
+                pulsante.click()
+                self.assertNotEqual(chiusa, gruppo.isCollapsed())
+        dlg.hide()
 
 
 if __name__ == "__main__":

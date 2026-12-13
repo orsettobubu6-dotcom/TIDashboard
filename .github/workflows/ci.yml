@@ -1,9 +1,11 @@
 # CI del plugin QGIS TIDashboard.
 #
-# Tre job separati di proposito:
+# Quattro job separati di proposito:
 #   python-puro  - 10 secondi, niente QGIS, niente rete
 #   pacchetto    - zip in dist/ + SHA256 + metadata
 #   qgis         - Docker ufficiale QGIS 4.2, test di simbologia e planimetria
+#
+#   interfaccia - widget reali Qt6, senza display
 #
 # Un tag vX.Y.Z pubblica GitHub Release con lo zip della CI, non uno
 # costruito a mano. version= in metadata.txt deve coincidere col tag.
@@ -134,13 +136,21 @@ jobs:
             done
           fi
           exit "$esito"
-        # test_dialog_ui.py alza una GUI vera: va con xvfb in un secondo
-        # tempo, non in questo job. Un rosso per un QMessageBox non deve
-        # mascherare un regressione sui simboli a 600 dpi.
+
+  interfaccia:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dialogo Qt6 con PyQGIS 4.2
+        run: |
+          docker run --rm --network none --entrypoint python3 \
+            -v "$PWD":/src:ro -w /src -e QT_QPA_PLATFORM=offscreen \
+            qgis/qgis:4.2-trixie -X faulthandler tidashboard/test_dialog_ui.py
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [python-puro, pacchetto, qgis]
+    needs: [python-puro, pacchetto, qgis, interfaccia]
     runs-on: ubuntu-latest
     permissions:
       contents: write

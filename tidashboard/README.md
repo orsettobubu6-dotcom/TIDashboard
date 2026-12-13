@@ -8,6 +8,14 @@ Plugin QGIS per i dati della misurazione ufficiale svizzera, modello ticinese
 > estratto ufficiale né con una validazione dell'autorità competente. Le
 > planimetrie prodotte riportano la dicitura «Riproduzione senza valore legale».
 
+## Interfaccia 1.4.0
+
+Scegli prodotto e comune nella barra in alto. I collegamenti sotto la barra
+portano alle schede e indicano i requisiti mancanti. Apri **Registro** per
+filtrare, copiare o salvare i messaggi. Nella scheda Planimetria puoi
+richiudere la ricerca senza perdere il centro fissato. **Sgancia** ripristina
+il centramento sulla vista.
+
 ## Cosa fa
 
 1. **Importa** un file ITF in GeoPackage (via ili2gpkg) e applica la simbologia
