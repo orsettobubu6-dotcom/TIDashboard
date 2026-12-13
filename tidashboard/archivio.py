@@ -532,7 +532,7 @@ def pianifica_cartella(percorso_gpkg, cartella, modello_atteso=None,
             lavori.append(Lavoro(itf, piano.comune, RIFIUTA, (
                 "Il comune %s arriva anche da %s. Quale dei due file valga non "
                 "lo puo' decidere il programma: tienine uno solo."
-                % (piano.comune.etichetta, os.path.basename(visti[numero]))))
+                % (piano.comune.etichetta, os.path.basename(visti[numero])))))
             continue
         visti[numero] = itf
 
