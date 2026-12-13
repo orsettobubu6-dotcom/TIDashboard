@@ -1,5 +1,42 @@
 # Diario delle versioni
 
+## Non ancora pubblicato
+
+**Riprese sulla 1.4.0 le correzioni di robustezza perse nel passaggio.**
+Rilette una a una contro il codice della 1.4.0, con le prove di regressione:
+
+- un file di import che non si apre torna a FERMARE il lavoro con un
+  messaggio chiaro: la 1.4.0 riconosceva il caso (`NON_LEGGIBILE`) ma non lo
+  collegava — `spiega()` rispondeva "" (letto come "tutto a posto") e
+  `e_bloccante()` guardava solo il modello diverso: l'importazione partiva
+  e falliva dentro Java minuti dopo;
+- gli URI SQLite tornano a sopportare `%`, `?` e `#` nel percorso, dal
+  modulo unico `sqlite_uri.py` usato da tutti e cinque i punti che aprono
+  GeoPackage (la 1.4.0 codificava solo `?`, e solo in un posto: un `#` nel
+  nome della cartella apriva un database vuoto in silenzio);
+- la ricerca del fondo non fa piu' scappare un `struct.error` da un blob
+  con l'envelope troncato, e conta le parti anche quando una non ha
+  envelope;
+- la consegna torna a NON cancellare una `symbols/` trovata nella cartella:
+  se e' diversa da quella del plugin viene spostata a fianco
+  (`symbols.precedente`), se e' identica non viene toccata;
+- i nomi con entita' XML (`R&amp;S`) tornano a corrispondere fra progetto e
+  filesystem nella verifica della consegna;
+- lo scaricamento rifiuta i redirect verso HTTP (il canale non si degrada
+  in chiaro senza che nessuno se ne accorga), l'estrazione ha un tetto di
+  2 GiB contro gli zip-bomb e non lascia file a meta' se fallisce, e il
+  timeout di lettura scende da 300 a 60 secondi: una read bloccata non
+  tiene piu' la finestra chiusa cinque minuti oltre l'"Annulla";
+- la sonda `java -version` torna a due secondi per candidato: N eseguibili
+  rotti non congelano la finestra per Nx5 secondi;
+- il caso vero del crash con thread attivi: la X della finestra nasconde
+  soltanto, ma il ricaricamento del plugin e l'uscita da QGIS distruggono
+  la finestra davvero — ora `unload()` ferma i worker prima, e tutti i
+  worker ausiliari (inventario, rilettura DXF, indice e scaricamento MU)
+  sono iscritti in un registro che la chiusura consulta: UNA conferma sola
+  per tutto il lavoro in corso.
+
+
 ## 1.4.0 · In revisione
 
 - Le sei schede scorrono indipendentemente dalla testata. Prodotto e comune
