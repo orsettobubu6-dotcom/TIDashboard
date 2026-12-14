@@ -1,750 +1,859 @@
-# La ricerca dei fondi, per come e' davvero.
+# TIDashboard - dati della misurazione ufficiale svizzera in QGIS
+# Copyright (C) 2026 Gabriele Peverelli
 #
-# Si cercano le PROPOSTE che portano un numero di fondo, con la pagina della
-# ricerca veloce di smartgeo. Le altre superfici che mostrano numeri che
-# somigliano a fondi - le richieste, i luoghi - si ignorano: non sono fondi,
-# e trattarle come tali fa lavorare su numeri sbagliati.
+# Questo programma e' software libero: lo si puo' ridistribuire e modificare
+# secondo i termini della GNU General Public License pubblicata dalla Free
+# Software Foundation, versione 2 o (a scelta) una successiva. Il testo si
+# trova nel file LICENSE distribuito insieme al programma.
+
+# Ricerca di un fondo nel GeoPackage, modello MD01MUTI7MN95, TOPIC
+# Beni_immobili.
 #
-# Come si arriva alla pagina: nella ricerca veloce c'e' da scrivere un numero
-# di fondo; quello che torna non e' il fondo, e' il LUOGO dove quella strada
-# attraversa quel numero; dentro quel luogo c'e' la voce "Fondi", che e'
-# finalmente l'elenco vero. Tre salti, due liste in mezzo. Tutto quello che
-# segue serve a fare quei tre salti col browser, controllando a ogni giro
-# che la lista sia finita di caricare prima di leggerla - altrimenti si
-# raccolgono i primi arrivati come se fossero tutti.
-import time
+# QUI NON SI IMPORTA QGIS. La ricerca e' interrogazione di un GeoPackage,
+# cioe' di un file SQLite: tenerla separata dall'interfaccia la rende
+# provabile senza costruire una finestra, ed e' il motivo per cui anche le
+# estensioni si calcolano leggendo il formato invece di chiedere a QGIS.
+#
+# LE DUE COSE DA SAPERE SUL MODELLO
+#
+# 1. La chiave di un fondo NON e' il numero: e' la coppia (IdentAN, Numero).
+#    IdentAN e' composto TICCCSS, dove CCC e' il numero del comune (quello
+#    fiscale cantonale, cfr. Comune.Nofisc) e SS il numero di SEZIONE. Molti
+#    comuni ticinesi hanno piu' sezioni, e lo stesso numero si ripete in
+#    ognuna: su Mendrisio (TI632, dieci sezioni) il numero 99 esiste in tutte
+#    e dieci. Per questo cerca() restituisce SEMPRE una lista e non il primo
+#    risultato: scegliere per conto dell'utente vorrebbe dire portarlo sul
+#    fondo sbagliato nove volte su dieci, senza dirglielo.
+#
+# 2. Il Fondo NON ha geometria. La geometria sta sulle sue parti -
+#    Bene_immobile, DPSSP, Miniera - e un fondo puo' averne piu' d'una
+#    (Superficie_totale nel modello esiste proprio per quel caso), quindi
+#    l'estensione e' l'unione delle parti. Se non ce n'e' nessuna si ripiega
+#    su PosFondo, che e' il punto di iscrizione del numero: non e' la
+#    geometria del fondo, ma dice dove si trova, ed e' meglio di niente.
+import math
+import os
+import re
+import sqlite3
+import struct
 
-from selenium.webdriver.common.by import By
-from selenium.webdriver.common.keys import Keys
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.support.ui import WebDriverWait
+# Numero massimo di risultati restituiti. Non e' una preferenza: senza,
+# cercare un numero frequente su un cantone intero riempirebbe l'elenco di
+# migliaia di righe che nessuno scorre.
+LIMITE_RISULTATI = 50
 
-# Il fondo, cosi' come torna dal sito: numero, via, comune, e l'indirizzo
-# della pagina. L'indirizzo va tenuto dal primo momento: dopo averlo letto
-# dalla lista, la pagina sotto cambia, e chi lo vuole dopo non lo trova piu'.
-class Offerta(object):
-    __slots__ = ("fondo", "via", "comune", "url")
+# Suffissi delle tabelle. Non si cablano i nomi completi: ili2gpkg li compone
+# da topic e classe e la regola e' cambiata fra le versioni (vedi la stessa
+# scelta in dati_comune.py). Si cercano per forma.
+SUFFISSO_FONDO = "_fondo"
+SUFFISSI_PARTI = ("_bene_immobile", "_dpssp", "_miniera")
+SUFFISSO_POSFONDO = "_posfondo"
+SUFFISSO_COMUNE = "_comune"
+# Il nome della sezione. Area_di_numerazione NON ha un campo nome - ha solo
+# Ct, NumeroAN e IncartoTecnico - ma Nome_di_localita porta un IdentAN e un
+# Nome, e in Ticino le sezioni di un comune aggregato sono gli ex comuni.
+# Su Mendrisio: TI63203 -> Arzo, TI63209 -> Ligornetto, e cosi' via.
+SUFFISSO_LOCALITA = "nome_di_localita"
 
-    def __init__(self, fondo, via, comune, url):
-        self.fondo = fondo
-        self.via = via
-        self.comune = comune
-        self.url = url
+# Gli oggetti "in progetto" non fanno parte del contenuto del piano (cap.
+# 1.5.3) e non sono un fondo esistente: si escludono per difetto.
+SUFFISSO_PROG = "prog"
+
+
+class FondoTrovato(object):
+    """Un fondo, con quanto serve per mostrarlo e per andarci sopra.
+
+    'extent' e 'centro' sono in EPSG:2056 e possono essere None: un fondo
+    senza geometria ne' PosFondo esiste nei dati ma non si sa dove sia, e
+    dirlo e' piu' onesto che centrarsi su coordinate inventate."""
+
+    __slots__ = ("identan", "numero", "sezione", "sezione_nome",
+                 "comune_nr", "comune",
+                 "egrid", "validita", "integralita", "genere", "superficie",
+                 "extent", "centro", "origine_geometria", "n_parti",
+                 "contorno")
+
+    def __init__(self, **kw):
+        for nome in self.__slots__:
+            setattr(self, nome, kw.get(nome))
+
+    @property
+    def etichetta(self):
+        """Riga da mostrare nell'elenco. La SEZIONE viene per prima dopo il
+        numero: e' l'informazione che distingue due risultati altrimenti
+        identici, e metterla in fondo la renderebbe invisibile."""
+        pezzi = ["Fondo %s" % (self.numero or "?")]
+        if self.sezione:
+            pezzi.append("sezione %s%s" % (self.sezione,
+                         " %s" % self.sezione_nome if self.sezione_nome else ""))
+        # Il comune non si ripete se e' gia' il nome della sezione: la
+        # sezione principale di un comune aggregato porta il nome del comune
+        # stesso, e "sezione 01 Mendrisio · Mendrisio" e' solo rumore.
+        if self.comune and self.comune != self.sezione_nome:
+            pezzi.append(self.comune)
+        if self.superficie:
+            pezzi.append("%s m²" % self.superficie)
+        if self.validita and self.validita != "in_vigore":
+            pezzi.append(self.validita)
+        if self.extent is None:
+            pezzi.append("senza geometria")
+        return " · ".join(pezzi)
 
     def __repr__(self):
-        return "<Offerta %s %s, %s>" % (self.fondo, self.via, self.comune)
+        return "<FondoTrovato %s/%s>" % (self.identan, self.numero)
 
 
-# La pagina dei risultati e' una di queste tre cose, non di piu'.
-# CONFERMA: chiede "vuoi vedere i contenuti come ospite?" - va cliccata.
-# LISTA_LUOGHI: una lista di luoghi da scorrere fino a trovare "Fondi".
-# LISTA_FONDI: gia' dentro un luogo, con le proposte vere.
-# Di tutto il resto non si sa niente: None.
-CONFERMA = "conferma"
-LISTA_LUOGHI = "lista_luoghi"
-LISTA_FONDI = "lista_fondi"
-
-
-# Quante cifre deve avere il numero scritto nella casella.
-# Un fondo ne ha sette o otto; sei cifre e' il numero della SCHEDA (cosi' lo
-# chiama il sito), che apre un elenco intermedio diverso; meno di sei apre
-# la lista di ogni fondo che comincia cosi', centinaia di proposte, e non
-# si deve accettare per sbaglio.
-CIFRE_MINIME = 6
-
-# La casella di ricerca con la lente d'ingrandimento, in cima alla pagina.
-CASELLA = (By.XPATH, "//input[@placeholder='Cerca']")
-
-# Ogni voce di una lista e' una cella con dentro un link; il link porta il
-# titolo e l'indirizzo della pagina che apre. Le liste sono fatte cosi'
-# ovunque nel sito, quindi un selettore solo basta per tutte e due.
-VOCA = (By.CSS_SELECTOR, "table tbody tr td a")
-
-# L'elenco dei luoghi appare sotto la casella mentre si scrive; finche' non
-# e' pronto, dentro la tabella non c'e' niente. Ecco perche' si aspetta.
-ATTESA_LUOGHI = 20        # secondi di pazienza per la lista dei luoghi
-ATTESA_PAGINA = 20        # per il caricamento delle pagine
-ATTESA_CONFERMA = 3       # la conferma, se arriva, arriva subito
-PAUSA_DOPO_CLICK = 0.6    # la lista dei fondi si riempie un attimo dopo
-
-
-def solo_cifre(testo):
-    """Tiene le sole cifre di un testo: '2718 000' diventa '2718000'."""
-    return "".join(c for c in str(testo) if c.isdigit())
-
-
-def numero_fondo_valido(testo):
-    """Vero se il testo scritto dall'utente e' un numero di fondo accettabile.
-
-    Torna la stringa pulita, o None. Stringhe invece di True/False, cosi'
-    chi chiama ha gia' il numero pronto da scrivere nella casella."""
-    cifre = solo_cifre(testo)
-    return cifre if len(cifre) >= CIFRE_MINIME else None
-
-
-def numero_scheda(testo):
-    """Sei cifre: la ricerca apre l'elenco intermedio delle schede, non
-    direttamente i luoghi."""
-    cifre = solo_cifre(testo)
-    return cifre if len(cifre) == 6 else None
-
-
-def trova_casella(driver, timeout=ATTESA_LUOGHI):
-    """La casella di ricerca, appena e' cliccabile."""
-    return WebDriverWait(driver, timeout).until(
-        EC.element_to_be_clickable(CASELLA))
-
-
-def guarda_la_pagina(driver, timeout=ATTESA_CONFERMA):
-    """Che cosa c'e' davanti: CONFERMA, LISTA_LUOGHI, LISTA_FONDI, o None.
-
-    La pagina di conferma porta una domanda sull'accesso come ospite; la
-    lista dei fondi si riconosce perche' la riga di intestazione dice
-    "Proposte"; la lista dei luoghi ha link e non quella riga."""
-    try:
-        WebDriverWait(driver, timeout).until(
-            lambda d: d.find_elements(By.XPATH, "//*[contains(text(), 'ospite')]")
-            or d.find_elements(*VOCA))
-    except Exception:
+def sezione_di(identan):
+    """Le ultime due cifre di IdentAN (TICCCSS). None se non e' della forma
+    attesa: meglio nessuna sezione che una inventata tagliando una stringa
+    di lunghezza diversa."""
+    if not identan:
         return None
-    if driver.find_elements(By.XPATH, "//*[contains(text(), 'ospite')]"):
-        return CONFERMA
-    if driver.find_elements(By.XPATH, "//th[contains(., 'Proposte')] | //td[contains(., 'Proposte')]"):
-        return LISTA_FONDI
-    if driver.find_elements(*VOCA):
-        return LISTA_LUOGHI
-    return None
+    testo = str(identan).strip()
+    if len(testo) < 3 or not testo[-2:].isdigit():
+        return None
+    return testo[-2:]
 
 
-def accetta_conferma(driver, timeout=ATTESA_CONFERMA):
-    """Clicca il bottone che accetta l'accesso come ospite, se c'e'."""
-    try:
-        bottone = WebDriverWait(driver, timeout).until(
-            EC.element_to_be_clickable((
-                By.XPATH, "//button[contains(., 'spite')] | //a[contains(., 'spite')]")))
-        bottone.click()
-        return True
-    except Exception:
-        return False
+def comune_di(identan):
+    """Le cifre del comune in IdentAN (TICCCSS): quanto sta fra il prefisso
+    cantonale e le due cifre di sezione."""
+    if not identan:
+        return None
+    testo = str(identan).strip()
+    cifre = "".join(c for c in testo if c.isdigit())
+    if len(cifre) < 3:
+        return None
+    return cifre[:-2] or None
 
 
-def apri_pagina(driver, indirizzo, timeout=ATTESA_PAGINA):
-    """Carica una pagina e bada che arrivi davvero, non che sia solo partita."""
-    driver.set_page_load_timeout(timeout)
-    driver.get(indirizzo)
+def normalizza_numero(numero):
+    """Forma di confronto del numero di fondo.
 
-
-def lista_luoghi(driver, timeout=ATTESA_LUOGHI):
-    """Le voci della lista dei luoghi sotto la casella, una volta comparsa.
-
-    RITORNA UNA LISTA DI ELEMENTI vivi del browser: vanno usati subito,
-    perche' la pagina che li contiene puo' essere rimpiazzata in ogni
-    momento, e un elemento di una pagina che non c'e' piu' e' spazzatura."""
-    try:
-        WebDriverWait(driver, timeout).until(
-            EC.presence_of_element_located(VOCA))
-    except Exception:
-        return []
-    return driver.find_elements(*VOCA)
-
-
-def scrivi_nella_casella(driver, numero):
-    """Scrive il numero nella casella di ricerca.
-
-    Si pulisce PRIMA di scrivere, e si aspetta che la scrittura sia visibile
-    nella casella prima di mollare: se il numero non c'e' tutto, la lista
-    che arriva e' quella di un numero diverso."""
-    casella = trova_casella(driver)
-    casella.clear()
-    casella.send_keys(numero)
-    WebDriverWait(driver, ATTESA_PAGINA).until(
-        lambda d: d.find_element(*CASELLA).get_attribute("value") == numero)
-
-
-def proposte_nella_lista_fondi(driver):
-    """Le proposte dell'elenco Fondi, come Offerta.
-
-    LEGGE DUE VOLTE: una per il numero e una per via e comune. No, non e' un
-    lusso: gli elementi della pagina cambiano sotto le dita mentre la lista si
-    riordina, e tenere un elemento per rileggerlo dopo e' il modo sicuro di
-    trovare spazzatura. Prima si fotografano TUTTI i numeri, poi - passaggio
-    per passaggio - si riprendono dal browser, e solo di quelli si leggono
-    via e comune."""
-    offerte = []
-    try:
-        WebDriverWait(driver, ATTESA_PAGINA).until(
-            EC.presence_of_element_located(VOCA))
-    except Exception:
-        return []
-    # Prima fotografia: tutti i numeri, nell'ordine in cui compaiono.
-    numeri = []
-    for voce in driver.find_elements(*VOCA):
-        cifre = solo_cifre(voce.text)
-        if len(cifre) >= 7:      # i fondi hanno 7-8 cifre; la scheda no
-            numeri.append((cifre, voce.text.strip()))
-    # Seconda fotografia: per ogni numero, via e comune dalla stessa riga.
-    for cifre, _ in numeri:
-        via, comune, url = "", "", ""
-        for voce in driver.find_elements(*VOCA):
-            if solo_cifre(voce.text) != cifre:
-                continue
-            url = voce.get_attribute("href") or ""
-            riga = voce.find_element(By.XPATH, "./ancestor::tr")
-            celle = riga.find_elements(By.TAG_NAME, "td")
-            if len(celle) >= 2:
-                via = celle[1].text.strip()
-            if len(celle) >= 3:
-                comune = celle[2].text.strip()
-            break
-        offerte.append(Offerta(cifre, via, comune, url))
-    return offerte
-
-
-def cerca_per_numero(driver, numero, pausa=PAUSA_DOPO_CLICK):
-    """Tutto il giro: dalla pagina iniziale alle proposte dei fondi.
-
-    Restituisce la lista delle Offerta. Vuota se in qualunque punto del giro
-    la pagina non e' quella attesa - meglio niente che una risposta presa
-    dalla pagina sbagliata."""
-    numero = numero_fondo_valido(numero)
+    Gli zeri iniziali si tolgono SOLO se il numero e' tutto cifre: '0452' e
+    '452' sono lo stesso fondo, ma un numero che contiene lettere (parti di
+    fondo, casi cantonali) va confrontato per come e' scritto, altrimenti
+    '0A' e 'A' verrebbero confusi."""
     if numero is None:
-        return []
+        return None
+    testo = str(numero).strip()
+    if not testo:
+        return None
+    if testo.isdigit():
+        return str(int(testo))
+    return testo
 
-    # Primo salto: la ricerca veloce, scrivere il numero, aspettare i luoghi.
-    scrivi_nella_casella(driver, numero)
-    luoghi = lista_luoghi(driver)
 
-    # Con sei cifre arriva prima l'elenco delle schede: entra nella prima.
-    if numero_scheda(numero) and luoghi:
-        for voce in luoghi:
-            if solo_cifre(voce.text) == numero:
-                try:
-                    voce.click()
-                except Exception:
-                    return []
-                break
-        else:
-            # Il numero esatto non c'e': la ricerca non ha capito. Stop.
-            return []
-        luoghi = lista_luoghi(driver)
+# "452-01", "452 / 01", "452/1", "452.01": numero e sezione in un campo solo.
+# Il separatore e' uno qualunque fra - / . spazio, con spazi facoltativi
+# attorno; la sezione e' di una o due cifre.
+_SEPARATO = re.compile(r"^\s*(?P<numero>[0-9A-Za-z]+)\s*[-/.\s]\s*(?P<sezione>\d{1,2})\s*$")
 
-    # Secondo salto: dentro i luoghi, cercare la voce "Fondi".
-    voce_fondi = None
-    for voce in luoghi:
-        if voce.text.strip().lower().startswith("fondi"):
-            voce_fondi = voce
+
+def analizza_ricerca(testo):
+    """Divide un testo di ricerca in (numero, sezione).
+
+    Serve perche' il modo naturale di scrivere un fondo di un comune con
+    sezioni e' "452-01", non due campi separati. Se non c'e' separatore la
+    sezione resta None e la ricerca la cerchera' in tutte."""
+    if not testo:
+        return None, None
+    testo = str(testo).strip()
+    if not testo:
+        return None, None
+    m = _SEPARATO.match(testo)
+    if m:
+        return m.group("numero"), m.group("sezione").zfill(2)
+    return testo, None
+
+
+# --- lettura del GeoPackage ------------------------------------------------
+
+def _tabelle(con):
+    return [r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")]
+
+
+def _colonne(con, tabella):
+    return [r[1].lower() for r in con.execute('PRAGMA table_info("%s")' % tabella)]
+
+
+def _senza_prog(nomi):
+    return [n for n in nomi if not n.lower().endswith(SUFFISSO_PROG)]
+
+
+def _trova_tabelle(con, includi_prog=False):
+    """Individua per forma le tabelle che servono. Ritorna un dizionario;
+    'fondo' e' l'unica indispensabile."""
+    tutte = _tabelle(con)
+    def per_suffisso(suffisso):
+        trovate = [t for t in tutte if t.lower().endswith(suffisso)]
+        return trovate if includi_prog else _senza_prog(trovate)
+
+    fondo = None
+    for t in per_suffisso(SUFFISSO_FONDO):
+        # La tabella giusta e' quella con la chiave del modello: cosi' non si
+        # confonde con eventuali omonimie (p.es. una vista o PosFondo).
+        col = _colonne(con, t)
+        if "identan" in col and "numero" in col:
+            fondo = t
             break
-    if voce_fondi is None:
-        # Nessun luogo porta la voce Fondi: numero senza fondi, o pagina
-        # diversa da quella attesa. Meglio vuoto che inventato.
-        return []
+    parti = []
+    for suffisso in SUFFISSI_PARTI:
+        for t in per_suffisso(suffisso):
+            col = _colonne(con, t)
+            riferimento = [c for c in col if c.endswith("_di")]
+            if "geometria" in col and riferimento:
+                parti.append((t, riferimento[0]))
+    posfondo = None
+    for t in per_suffisso(SUFFISSO_POSFONDO):
+        col = _colonne(con, t)
+        if "pos" in col and any(c.endswith("_di") for c in col):
+            posfondo = (t, [c for c in col if c.endswith("_di")][0])
+            break
+    comune = None
+    for t in tutte:
+        if t.lower().endswith(SUFFISSO_COMUNE) and "nome" in _colonne(con, t):
+            comune = t
+            break
+    localita = None
+    for t in tutte:
+        if t.lower().endswith(SUFFISSO_LOCALITA):
+            col = _colonne(con, t)
+            if "identan" in col and "nome" in col:
+                localita = t
+                break
+    return {"fondo": fondo, "parti": parti, "posfondo": posfondo,
+            "comune": comune, "localita": localita}
 
-    # Terzo salto: aprire la voce Fondi e leggere l'elenco finito.
+
+def _envelope(blob):
+    """Estensione di una geometria GeoPackage, letta dall'INTESTAZIONE del
+    blob invece che decodificando la geometria.
+
+    Il formato GPKG mette un envelope facoltativo subito dopo l'intestazione
+    di 8 byte; il bit 0 dei flag da' l'ordine dei byte e i bit 1-3 dicono
+    quante coordinate ha (1 = xy, cioe' quattro double: minx, maxx, miny,
+    maxy). Verificato sui dati reali: flag 0x02 -> big endian, envelope xy, e
+    i byte 4-7 valgono 2056, cioe' proprio EPSG:2056.
+
+    Ritorna (xmin, ymin, xmax, ymax) oppure None se l'envelope non c'e' -
+    caso ammesso dal formato, e in quel caso non si prova a decodificare la
+    geometria: si ripiega piu' in alto su PosFondo."""
+    if not blob or len(blob) < 8:
+        return None
+    b = bytes(blob)
+    if b[0:2] != b"GP":
+        return None
+    flag = b[3]
+    ordine = "<" if (flag & 1) else ">"
+    codice = (flag >> 1) & 7
+    if codice != 1:                      # 0 = assente; 2..4 = con z/m
+        if codice in (2, 3, 4):
+            n = {2: 6, 3: 6, 4: 8}[codice]
+            # L'intestazione dichiara l'envelope, ma un blob troncato
+            # (conversione interrotta, copia parziale) non lo contiene
+            # tutto: senza il controllo struct.unpack_from solleva, e
+            # struct.error non e' una sqlite3.Error - usciva dallo slot
+            # di ricerca senza messaggio.
+            if len(b) < 8 + 8 * n:
+                return None
+            valori = struct.unpack_from(ordine + "%dd" % n, b, 8)
+            return (valori[0], valori[2], valori[1], valori[3])
+        return None
+    if len(b) < 40:                      # 8 di intestazione + 4 double
+        return None
+    minx, maxx, miny, maxy = struct.unpack_from(ordine + "4d", b, 8)
+    return (minx, miny, maxx, maxy)
+
+
+def _punto(blob):
+    """Coordinate di un POINT GeoPackage, per il ripiego su PosFondo. Se
+    l'envelope c'e' lo si usa; altrimenti si legge il WKB, che per un punto
+    e' corto e sicuro da decodificare."""
+    est = _envelope(blob)
+    if est:
+        return (est[0], est[1])
+    if not blob or len(blob) < 8:
+        return None
+    b = bytes(blob)
+    flag = b[3]
+    codice = (flag >> 1) & 7
+    salta = 8 + {0: 0, 1: 32, 2: 48, 3: 48, 4: 64}.get(codice, 0)
+    if len(b) < salta + 21:
+        return None
+    ordine = "<" if b[salta] else ">"
+    tipo = struct.unpack_from(ordine + "I", b, salta + 1)[0]
+    if tipo % 1000 != 1:                 # non e' un punto
+        return None
+    x, y = struct.unpack_from(ordine + "2d", b, salta + 5)
+    return (x, y)
+
+
+def _salto_intestazione(b):
+    """Quanti byte occupa l'intestazione GeoPackage prima del WKB."""
+    codice = (b[3] >> 1) & 7
+    return 8 + {0: 0, 1: 32, 2: 48, 3: 48, 4: 64}.get(codice, 0)
+
+
+def _contorno(blob):
+    """I vertici del contorno esterno di un POLYGON o MULTIPOLYGON.
+
+    L'envelope basta per sapere se un fondo ci sta nel foglio, ma non per
+    sapere se ci starebbe GIRANDO il foglio: un fondo lungo e stretto in
+    diagonale ha un envelope molto piu' grande di se stesso. Per quello
+    servono i vertici veri.
+
+    Si leggono solo gli anelli ESTERNI: i buchi stanno dentro, e per l'ingombro
+    non contano. Ritorna una lista di (x, y), vuota se la geometria non e' un
+    poligono o se il WKB e' troncato - caso che capita davvero, l'envelope e'
+    facoltativo ma il WKB puo' esserci a meta'."""
+    if not blob or len(blob) < 8:
+        return []
+    b = bytes(blob)
+    if b[0:2] != b"GP":
+        return []
+    p = _salto_intestazione(b)
+    fuori = []
     try:
-        voce_fondi.click()
-    except Exception:
-        return []
-    time.sleep(pausa)            # la lista arriva un attimo dopo il click
-    return proposte_nella_lista_fondi(driver)
-
-
-def cerca_per_luogo(driver, indirizzo, pausa=PAUSA_DOPO_CLICK):
-    """Lo stesso giro, partendo dall'indirizzo di un luogo invece che dalla
-    casella: serve quando il luogo lo si conosce gia' (e' il caso della
-    ricerca interna del plugin)."""
-    apri_pagina(driver, indirizzo)
-    stato = guarda_la_pagina(driver)
-    if stato == CONFERMA:
-        if not accetta_conferma(driver):
+        ordine = "<" if b[p] else ">"
+        tipo = struct.unpack_from(ordine + "I", b, p + 1)[0]
+        p += 5
+        if tipo % 1000 == 6:                       # MULTIPOLYGON
+            n = struct.unpack_from(ordine + "I", b, p)[0]
+            p += 4
+            for _ in range(n):
+                # ogni poligono di un multi riporta il proprio ordine di byte
+                ordine = "<" if b[p] else ">"
+                p += 5
+                p = _leggi_anelli(b, p, ordine, fuori)
+        elif tipo % 1000 == 3:                     # POLYGON
+            _leggi_anelli(b, p, ordine, fuori)
+        elif tipo % 1000 == 10:                    # CURVEPOLYGON
+            _leggi_anelli_curvi(b, p, ordine, fuori)
+        elif tipo % 1000 == 12:                    # MULTISURFACE
+            n = struct.unpack_from(ordine + "I", b, p)[0]
+            p += 4
+            if n > len(b) - p:
+                return []
+            for _ in range(n):
+                if len(b) - p < 5:
+                    break
+                ordine = "<" if b[p] else ">"
+                sotto = struct.unpack_from(ordine + "I", b, p + 1)[0]
+                p += 5
+                p = (_leggi_anelli_curvi(b, p, ordine, fuori)
+                     if sotto % 1000 == 10
+                     else _leggi_anelli(b, p, ordine, fuori))
+        else:
             return []
-        stato = guarda_la_pagina(driver, ATTESA_PAGINA)
-    if stato == LISTA_FONDI:
-        return proposte_nella_lista_fondi(driver)
-    if stato != LISTA_LUOGHI:
+    except (struct.error, IndexError):
         return []
-    luoghi = lista_luoghi(driver)
-    for voce in luoghi:
-        if voce.text.strip().lower().startswith("fondi"):
-            try:
-                voce.click()
-            except Exception:
-                return []
-            time.sleep(pausa)
-            return proposte_nella_lista_fondi(driver)
-    return []
+    return fuori
 
 
-def apri(driver, indirizzo, timeout=ATTESA_PAGINA):
-    """Apre la pagina del fondo (quella della 'scheda del fondo')."""
-    apri_pagina(driver, indirizzo, timeout)
+def _leggi_anelli(b, p, ordine, fuori):
+    """Legge gli anelli di un poligono, tiene solo il primo (l'esterno) e
+    ritorna la posizione dopo l'ultimo.
+
+    IL CONTEGGIO SI CONTROLLA PRIMA DI USARLO. n_anelli e n_punti sono numeri
+    LETTI DAL FILE, e in un blob corrotto (o troncato) possono valere
+    qualunque cosa fino a 4 miliardi. La stringa di formato veniva composta
+    prima di guardare quanti byte restassero davvero: struct provava ad
+    allocare per quel numero di punti, e su un valore assurdo il risultato non
+    e' un errore di lettura ma un MemoryError, cioe' un guasto che sembra del
+    programma e non del dato.
+
+    Qui si confronta con lo spazio residuo del buffer. Un blob che promette
+    piu' punti di quanti ce ne stiano e' rotto, e si smette di leggerlo: la
+    ricerca perde quella geometria, non l'intero processo."""
+    if len(b) - p < 4:
+        return len(b)
+    n_anelli = struct.unpack_from(ordine + "I", b, p)[0]
+    p += 4
+    for i in range(n_anelli):
+        if len(b) - p < 4:
+            return len(b)
+        n_punti = struct.unpack_from(ordine + "I", b, p)[0]
+        p += 4
+        if 16 * n_punti > len(b) - p:
+            return len(b)       # il blob promette piu' di quanto contiene
+        if i == 0:
+            valori = struct.unpack_from(ordine + "%dd" % (2 * n_punti), b, p)
+            fuori.extend(zip(valori[0::2], valori[1::2]))
+        p += 16 * n_punti
+    return p
 
 
-def offerta_principale(driver, numero, pausa=PAUSA_DOPO_CLICK):
-    """La prima proposta del fondo cercato, o None.
+# Scostamento massimo fra l'arco vero e la spezzata che lo sostituisce, in
+# metri. Un centimetro: il contorno serve a decidere se un fondo ci sta nel
+# foglio girandolo, e a 1:500 - la scala piu' grande della norma - un
+# centimetro sul terreno e' due centesimi di millimetro sulla carta.
+SCOSTAMENTO_ARCO = 0.01
+# Quanti pezzi al massimo per un arco solo. E' una valvola di sicurezza contro
+# un arco patologico, non un modo di risparmiare: quando scatta, la tolleranza
+# qui sopra NON e' piu' garantita, e degrada in silenzio.
+#
+# Il valore viene da quanto serve al caso peggiore realistico. Con 64 il tetto
+# scattava gia' su mezzo giro di raggio 50 m - una rotonda, cioe' niente di
+# esotico - e lo scostamento saliva a 1.5 cm invece del centimetro promesso:
+# trovato da una prova che misurava la saetta invece di fidarsi della formula.
+# Mezzo giro di raggio 500 m ne chiede 249, ed e' il piu' grande che abbia
+# senso su un confine di fondo.
+PEZZI_ARCO_MAX = 256
 
-    Serve al flusso semplice: l'utente scrive un numero, vuole IL fondo.
-    La prima proposta e' quella del numero esatto; le altre sono i fondi
-    vicini che il sito elenca insieme."""
-    offerte = cerca_per_numero(driver, numero, pausa)
-    if not offerte:
+
+def _doppi_per_punto(tipo):
+    """Quante coordinate porta un punto, secondo il tipo WKB.
+
+    1000+ = Z, 2000+ = M, 3000+ = ZM. Serve per saltare i punti della
+    lunghezza giusta: leggerli come XY su una geometria con quota
+    scambierebbe la Z del primo punto per la X del secondo, e ne uscirebbero
+    coordinate verosimili e sbagliate."""
+    return 2 + (1 if 1000 <= tipo < 3000 else 0) + (1 if tipo >= 2000 else 0)
+
+
+def _punti(b, p, ordine, n_punti, doppi):
+    """Legge n punti e ritorna (lista di (x,y), posizione dopo).
+
+    Il conteggio si controlla contro lo spazio residuo prima di usarlo: vedi
+    la nota in _leggi_anelli, e' lo stesso guasto (MemoryError su un blob
+    corrotto)."""
+    passo = 8 * doppi
+    if n_punti < 0 or passo * n_punti > len(b) - p:
+        return None, len(b)
+    valori = struct.unpack_from(ordine + ("%dd" % (doppi * n_punti)), b, p)
+    return [(valori[i * doppi], valori[i * doppi + 1])
+            for i in range(n_punti)], p + passo * n_punti
+
+
+def _densifica_arco(p0, pm, p1, tolleranza=SCOSTAMENTO_ARCO):
+    """I punti che sostituiscono l'arco per p0, pm, p1. Esclude p0, include p1.
+
+    IL CATASTO E' PIENO DI ARCHI e INTERLIS li conserva: sui dati veri il 15%
+    dei pezzi di contorno e' un CIRCULARSTRING. Tenere solo i tre punti
+    darebbe una spezzata che taglia la curva, con un errore pari alla saetta -
+    la stessa grandezza che ci ha morso sul bulge del DXF.
+
+    Se i tre punti sono allineati - o coincidono - non c'e' nessun cerchio da
+    ricostruire e si torna il segmento dritto, che li' e' la risposta giusta."""
+    (x0, y0), (xm, ym), (x1, y1) = p0, pm, p1
+    d = 2.0 * (x0 * (ym - y1) + xm * (y1 - y0) + x1 * (y0 - ym))
+    if abs(d) < 1e-12:
+        return [p1]                       # allineati: e' un segmento
+    q0, qm, q1 = x0 * x0 + y0 * y0, xm * xm + ym * ym, x1 * x1 + y1 * y1
+    cx = (q0 * (ym - y1) + qm * (y1 - y0) + q1 * (y0 - ym)) / d
+    cy = (q0 * (x1 - xm) + qm * (x0 - x1) + q1 * (xm - x0)) / d
+    raggio = math.hypot(x0 - cx, y0 - cy)
+    if raggio <= 0.0:
+        return [p1]
+    a0 = math.atan2(y0 - cy, x0 - cx)
+    am = math.atan2(ym - cy, xm - cx)
+    a1 = math.atan2(y1 - cy, x1 - cx)
+    due = 2.0 * math.pi
+    # Il verso e' quello che PASSA PER IL PUNTO DI MEZZO: e' l'unica cosa che
+    # distingue l'arco corto dall'arco lungo, che hanno gli stessi estremi.
+    giro = (a1 - a0) % due
+    if (am - a0) % due > giro:
+        giro -= due                       # si va dall'altra parte
+    if abs(giro) < 1e-12:
+        return [p1]
+    passo_max = (2.0 * math.acos(max(-1.0, 1.0 - tolleranza / raggio))
+                 if tolleranza < raggio else math.pi)
+    if passo_max <= 0.0:
+        return [p1]
+    pezzi = min(PEZZI_ARCO_MAX, max(1, int(math.ceil(abs(giro) / passo_max))))
+    return [(cx + raggio * math.cos(a0 + giro * i / float(pezzi)),
+             cy + raggio * math.sin(a0 + giro * i / float(pezzi)))
+            for i in range(1, pezzi + 1)]
+
+
+def _leggi_pezzo_di_curva(b, p, fuori):
+    """Un pezzo di contorno - LINESTRING o CIRCULARSTRING - con la sua
+    intestazione. Ritorna la posizione dopo."""
+    if len(b) - p < 5:
+        return len(b)
+    ordine = "<" if b[p] else ">"
+    tipo = struct.unpack_from(ordine + "I", b, p + 1)[0]
+    p += 5
+    if len(b) - p < 4:
+        return len(b)
+    n_punti = struct.unpack_from(ordine + "I", b, p)[0]
+    p += 4
+    punti, p = _punti(b, p, ordine, n_punti, _doppi_per_punto(tipo))
+    if punti is None:
+        return len(b)
+    if tipo % 1000 == 8:                  # CIRCULARSTRING
+        # I punti vanno a terne incatenate: p0 pm p1 pm p2 ... Il primo punto
+        # dell'arco successivo E' l'ultimo del precedente.
+        if not punti:
+            return p
+        if not fuori:
+            fuori.append(punti[0])
+        for i in range(0, len(punti) - 2, 2):
+            fuori.extend(_densifica_arco(punti[i], punti[i + 1], punti[i + 2]))
+    else:                                 # LINESTRING e tutto il resto
+        for punto in punti:
+            if not fuori or fuori[-1] != punto:
+                fuori.append(punto)
+    return p
+
+
+def _leggi_anello_curvo(b, p, fuori):
+    """Un anello di CURVEPOLYGON: e' una geometria a se', con la sua
+    intestazione, e puo' essere LINESTRING, CIRCULARSTRING o COMPOUNDCURVE.
+    Sui dati ticinesi veri e' sempre COMPOUNDCURVE."""
+    if len(b) - p < 5:
+        return len(b)
+    ordine = "<" if b[p] else ">"
+    tipo = struct.unpack_from(ordine + "I", b, p + 1)[0]
+    if tipo % 1000 != 9:                  # non e' un COMPOUNDCURVE
+        return _leggi_pezzo_di_curva(b, p, fuori)
+    p += 5
+    if len(b) - p < 4:
+        return len(b)
+    n_pezzi = struct.unpack_from(ordine + "I", b, p)[0]
+    p += 4
+    if n_pezzi > len(b) - p:              # piu' pezzi che byte residui: rotto
+        return len(b)
+    for _ in range(n_pezzi):
+        p = _leggi_pezzo_di_curva(b, p, fuori)
+        if p >= len(b):
+            break
+    return p
+
+
+def _leggi_anelli_curvi(b, p, ordine, fuori):
+    """Gli anelli di un CURVEPOLYGON: si tiene solo il primo, l'esterno, come
+    per i poligoni dritti."""
+    if len(b) - p < 4:
+        return len(b)
+    n_anelli = struct.unpack_from(ordine + "I", b, p)[0]
+    p += 4
+    if n_anelli > len(b) - p:
+        return len(b)
+    for i in range(n_anelli):
+        if i == 0:
+            p = _leggi_anello_curvo(b, p, fuori)
+        else:
+            p = _leggi_anello_curvo(b, p, [])     # i buchi si saltano
+        if p >= len(b):
+            break
+    return p
+
+
+def _unione(estensioni):
+    valide = [e for e in estensioni if e]
+    if not valide:
         return None
-    numero = numero_fondo_valido(numero)
-    for o in offerte:
-        if o.fondo == numero:
-            return o
-    return offerte[0]
+    return (min(e[0] for e in valide), min(e[1] for e in valide),
+            max(e[2] for e in valide), max(e[3] for e in valide))
 
 
-# ---------------------------------------------------------------------------
-# Come si arriva al file della misura dalla pagina del fondo.
-#
-# Nella pagina del fondo c'e' il quadro "Documenti". Dentro, la riga che
-# porta il file del rilievo ufficiale e' quella con la scritta che comincia
-# per "MU": e' il PDF - o lo ZIP - della misurazione ufficiale, e NON si
-# tocca nient'altro. Le altre righe del quadro (avvisi, estratti, piani)
-# non sono la misura: prenderle al posto del MU darebbe all'utente un file
-# che somiglia a quello giusto e non lo e'.
-#
-# Il quadro si presenta in due modi, e il programma deve saperli tutti e due:
-#
-# 1. LA RIGA E' GIA' IN PAGINA. E' il caso comune: il link MU sta in una
-#    tabella gia' caricata, e basta trovarlo.
-#
-# 2. LA RIGA ARRIVA DOPO. Con i fondi ricchi di documenti il quadro si
-#    riempie per gradi, e la riga MU puo' comparire qualche secondo dopo
-#    l'apertura. Per questo si aspetta, con pazienza misurata.
-#
-# In tutti e due i casi vale la stessa regola: il file e' quello della PRIMA
-# riga che comincia per MU. Se ce ne fossero due (misura nuova + misura
-# precedente), la prima e' la piu' recente: l'elenco li mette cosi'.
-# ---------------------------------------------------------------------------
-
-# La riga del documento MU, dentro il quadro Documenti.
-# "comincia per MU": il sito scrive "MU123..." attaccato, maiuscolo.
-RIGA_MU = (By.XPATH,
-           "//tr[.//td[starts-with(normalize-space(.), 'MU')] "
-           "or starts-with(normalize-space(.), 'MU')]")
-
-# Il link del file dentro la riga MU: e' quello che porta il PDF/ZIP.
-LINK_MU = (By.XPATH,
-           "//tr[.//td[starts-with(normalize-space(.), 'MU')] "
-           "or starts-with(normalize-space(.), 'MU')]//a[@href]")
-
-# L'intestazione del quadro Documenti: serve a capire se si e' nella pagina
-# giusta prima ancora di cercare la riga.
-QUADRO_DOCUMENTI = (By.XPATH, "//*[contains(text(), 'Documenti')]")
-
-# Quanto aspettare che la riga MU compaia. Piu' lungo delle attese di
-# navigazione: qui non si aspetta una pagina, si aspetta che una pagina gia'
-# aperta finisca di riempirsi.
-ATTESA_MU = 30
+def _nomi_comune(con, tabella):
+    """{numero fiscale: nome} dalla tabella dei comuni. Il numero fiscale e'
+    il CCC di IdentAN, quindi permette di dare un nome alla sezione trovata."""
+    if not tabella:
+        return {}
+    col = _colonne(con, tabella)
+    if "nofisc" not in col:
+        return {}
+    fuori = {}
+    for nofisc, nome in con.execute('SELECT nofisc, nome FROM "%s"' % tabella):
+        if nofisc is not None:
+            fuori[str(nofisc)] = nome
+    return fuori
 
 
-def trova_link_mu(driver, timeout=ATTESA_MU):
-    """Il link del file MU nella pagina del fondo, o None.
+def _nomi_sezione(con, tabella):
+    """{IdentAN: nome della sezione} da Nome_di_localita.
 
-    ASPETTA che la riga ci sia, non solo che la pagina sia aperta: e' la
-    differenza fra il caso 1 e il caso 2 qui sopra. Se finita l'attesa la
-    riga non c'e', vuol dire che quel fondo non ha una misura scaricabile -
-    cosa che succede - e None e' la risposta giusta, non un errore."""
+    La chiave e' l'IdentAN INTERO, non due cifre ritagliate: cosi' il nome
+    resta corretto qualunque sia la forma di IdentAN, che il modello
+    definisce come Ct + NumeroAN con NumeroAN TEXT*10 - nei dati reali si
+    incontrano anche "CH0100000001" e "TI02000000TI", non solo TICCCSS.
+
+    Il modello ammette PIU' localita' per area (IDENT IdentAN, Numero): in
+    quel caso non si sceglie, si lascia la sezione senza nome. Mostrarne una
+    a caso vorrebbe dire attribuire alla sezione un nome che non e' il suo."""
+    if not tabella:
+        return {}
+    per_identan = {}
+    for identan, nome in con.execute(
+            'SELECT identan, nome FROM "%s"' % tabella):
+        if identan and nome:
+            per_identan.setdefault(str(identan).strip(), set()).add(nome.strip())
+    return {k: list(v)[0] for k, v in per_identan.items() if len(v) == 1}
+
+
+def sezioni_disponibili(percorso_gpkg):
+    """Sezioni presenti, come coppie (codice, nome), ordinate per codice.
+
+    Il nome viene da Nome_di_localita e puo' essere None. Sono le sezioni
+    USATE DAI FONDI, non tutte le aree di numerazione del file: una consegna
+    ne contiene anche di cantonali e nazionali (CH0100000001) che non sono
+    sezioni di un comune.
+
+    Non c'e' alcun limite a dieci: il numero di sezioni e' quello che si
+    trova nei dati."""
+    con = _apri(percorso_gpkg)
+    if con is None:
+        return []
     try:
-        link = WebDriverWait(driver, timeout).until(
-            EC.presence_of_element_located(LINK_MU))
-    except Exception:
-        return None
-    return link.get_attribute("href")
-
-
-def ha_documenti(driver):
-    """Vero se la pagina mostra il quadro Documenti.
-
-    Controllo da fare PRIMA di aspettare la riga MU: se il quadro non c'e'
-    proprio, aspettare trenta secondi una riga che non arrivera' mai e'
-    tempo buttato."""
-    return bool(driver.find_elements(*QUADRO_DOCUMENTI))
-
-
-def scarica_mu_da_pagina(driver, cartella, timeout=ATTESA_MU, pausa=2.0):
-    """Scarica il file MU della pagina aperta. Restituisce il percorso del
-    file scaricato, o None.
-
-    Il download parte col click sul link; il browser lo mette nella cartella
-    dei download. Qui non si puo' sapere dove il browser la tenga, quindi la
-    cartella la decide chi chiama (il plugin la imposta all'avvio del
-    browser); questa funzione controlla che IL FILE NUOVO compaia li'
-    dentro e aspetta che sia finito di scrivere.
-
-    COME SI CAPISCE CHE E' FINITO: il browser scrive il file un pezzo alla
-    volta, e mentre scrive gli dà un nome provvisorio (.crdownload, .part).
-    Il file e' pronto quando il nome provvisorio e' sparito e la dimensione
-    non cambia piu' fra un controllo e l'altro."""
-    import os
-
-    link = trova_link_mu(driver, timeout)
-    if link is None:
-        return None
-
-    # Fotografia della cartella PRIMA del click: il file nuovo e' quello che
-    # prima non c'era. Senza questa fotografia si rischia di prendere un file
-    # vecchio rimasto li' da un'altra volta.
-    prima = set(os.listdir(cartella))
-
-    try:
-        driver.get(link)
-    except Exception:
-        # Alcuni browser rifiutano driver.get() su un file da scaricare e
-        # alzano un'eccezione pur partendo il download. Non e' un fallimento:
-        # si guarda la cartella, che e' l'unica verita'.
-        pass
-
-    # Attesa del file nuovo: compare il nome provvisorio, poi quello vero.
-    scaduto = time.time() + timeout + 60
-    provvisorio = None
-    while time.time() < scaduto:
-        adesso = set(os.listdir(cartella))
-        nuovi = adesso - prima
-        finiti = [n for n in nuovi
-                  if not n.endswith(".crdownload") and not n.endswith(".part")]
-        in_corso = [n for n in nuovi
-                    if n.endswith(".crdownload") or n.endswith(".part")]
-        if finiti and not in_corso:
-            nome = finiti[0]
-            percorso = os.path.join(cartella, nome)
-            # La dimensione deve stare ferma fra due sguardi: un file che
-            # cresce ancora non e' finito, anche se il nome sembra quello
-            # giusto.
-            try:
-                misura1 = os.path.getsize(percorso)
-            except OSError:
+        t = _trova_tabelle(con)
+        if not t["fondo"]:
+            return []
+        nomi = _nomi_sezione(con, t.get("localita"))
+        viste = {}
+        for (identan,) in con.execute('SELECT DISTINCT identan FROM "%s"' % t["fondo"]):
+            codice = sezione_di(identan)
+            if not codice:
                 continue
-            time.sleep(pausa)
-            try:
-                misura2 = os.path.getsize(percorso)
-            except OSError:
+            nome = nomi.get(str(identan).strip())
+            # Se due IdentAN diversi dessero lo stesso codice con nomi
+            # diversi (piu' comuni nella stessa consegna) il nome diventa
+            # ambiguo e si toglie, invece di far vincere l'ultimo letto.
+            if codice in viste and viste[codice] != nome:
+                viste[codice] = None
+            else:
+                viste[codice] = nome
+        return sorted(viste.items())
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+
+
+class Risultati(list):
+    """I fondi trovati, e - quando non se ne sono potuti cercare - il perche'.
+
+    E' UNA LISTA, cosi' chi la usa non cambia: si itera, si conta, e vale []
+    quando e' vuota. Ma porta anche 'problema', che distingue "quel fondo non
+    c'e'" da "non ho potuto cercare".
+
+    Serviva perche' la distinzione era sparita: un GeoPackage senza le tabelle
+    dei fondi, uno corrotto e un percorso inesistente davano tutti e tre la
+    lista vuota, cioe' la stessa risposta di una ricerca andata a buon fine e
+    senza esiti. L'utente leggeva "Nessun fondo trovato. Controlla numero,
+    sezione e comune" e andava a controllare dei dati che erano giusti.
+
+    E' lo stesso principio gia' applicato al controllo di deviazione del DXF:
+    un controllo che non ha potuto controllare niente non ha trovato niente di
+    buono."""
+
+    def __init__(self, iterabile=(), problema=None):
+        list.__init__(self, iterabile)
+        self.problema = problema
+
+    @property
+    def cercato_davvero(self):
+        return self.problema is None
+
+
+
+try:
+    from .sqlite_uri import uri_sola_lettura
+except ImportError:
+    from sqlite_uri import uri_sola_lettura
+
+def _apri(percorso_gpkg):
+    if not percorso_gpkg or not os.path.isfile(str(percorso_gpkg)):
+        return None
+    try:
+        # Sola lettura: la ricerca non deve poter toccare i dati.
+        return sqlite3.connect(uri_sola_lettura(percorso_gpkg), uri=True)
+    except sqlite3.Error:
+        return None
+
+
+def cerca(percorso_gpkg, numero=None, sezione=None, comune=None, egrid=None,
+          solo_in_vigore=True, includi_prog=False, limite=LIMITE_RISULTATI):
+    """Cerca i fondi che corrispondono ai criteri indicati.
+
+    Ritorna SEMPRE una lista, anche con un solo risultato: la
+    disambiguazione fra sezioni e' obbligatoria (vedi la nota in testa al
+    modulo) e restituire un oggetto solo inviterebbe a saltarla.
+
+    'numero'  numero del fondo; accetta anche "452-01" (vedi analizza_ricerca)
+    'sezione' due cifre; se indicata vince su quella dedotta dal numero
+    'comune'  nome o numero fiscale del comune
+    'egrid'   identificatore federale; se indicato basta da solo
+    'solo_in_vigore' esclude i fondi contestati
+    'includi_prog'   include gli oggetti in progetto (per difetto no)
+    """
+    if not percorso_gpkg:
+        return Risultati(problema="Non e' indicato nessun GeoPackage in cui "
+                                  "cercare.")
+    if not os.path.isfile(str(percorso_gpkg)):
+        return Risultati(problema="Il GeoPackage non esiste: %s"
+                                  % percorso_gpkg)
+    con = _apri(percorso_gpkg)
+    if con is None:
+        return Risultati(problema="Il GeoPackage non si e' potuto aprire: %s"
+                                  % percorso_gpkg)
+    try:
+        return _cerca(con, numero, sezione, comune, egrid, solo_in_vigore,
+                      includi_prog, limite)
+    except sqlite3.Error as e:
+        # SI DICE, non si ingoia. Prima qui usciva una lista vuota, che
+        # l'interfaccia mostrava come "Nessun fondo trovato": un errore di
+        # lettura diventava indistinguibile da un fondo che non c'e'.
+        return Risultati(problema="Errore leggendo il GeoPackage: %s. I dati "
+                                  "potrebbero essere danneggiati." % e)
+    finally:
+        con.close()
+
+
+def _cerca(con, numero, sezione, comune, egrid, solo_in_vigore, includi_prog,
+           limite):
+    t = _trova_tabelle(con, includi_prog)
+    if not t["fondo"]:
+        return Risultati(problema=(
+            "In questo GeoPackage non c'e' la tabella dei fondi: o non e' un "
+            "archivio della misurazione ufficiale, o l'importazione non e' "
+            "arrivata in fondo. Non e' che il fondo non ci sia: non si e' "
+            "potuto cercare."))
+    col_fondo = _colonne(con, t["fondo"])
+
+    # Il numero puo' portarsi dietro la sezione ("452-01"): si divide qui, e
+    # una sezione indicata a parte ha comunque la precedenza.
+    numero_pulito, sezione_dal_numero = analizza_ricerca(numero)
+    sezione = (sezione or sezione_dal_numero or "").strip() or None
+    if sezione:
+        sezione = sezione.zfill(2)
+
+    # I CRITERI DI RICERCA sono il numero e l'EGRID; sezione, comune e
+    # validita' sono FILTRI, cioe' restringono un risultato, non lo cercano.
+    # Senza questa distinzione una ricerca a campi vuoti passava comunque
+    # (bastava il filtro sulla validita' a rendere la clausola non vuota) e
+    # restituiva i primi 50 fondi del comune, come se li avesse trovati.
+    if not (numero and str(numero).strip()) and not (egrid and str(egrid).strip()):
+        return Risultati(problema=(
+            "Non e' stato chiesto niente: serve il numero del fondo oppure "
+            "l'EGRID. Sezione, comune e validita' restringono una ricerca, "
+            "non ne fanno una."))
+
+    dove, valori = [], []
+    if egrid and "egris_egrid" in col_fondo:
+        dove.append("UPPER(egris_egrid) = ?")
+        valori.append(str(egrid).strip().upper())
+    if numero_pulito:
+        # Il confronto e' sulla forma normalizzata, ma il numero e' TEXT nel
+        # modello: si confronta anche la forma grezza, cosi' un numero non
+        # numerico continua a trovarsi.
+        norm = normalizza_numero(numero_pulito)
+        dove.append("(numero = ? OR numero = ? OR "
+                    "(numero GLOB '[0-9]*' AND NOT numero GLOB '*[^0-9]*' "
+                    " AND CAST(numero AS INTEGER) = CAST(? AS INTEGER)))")
+        valori += [str(numero_pulito).strip(), norm, norm]
+    if sezione:
+        dove.append("substr(identan, -2) = ?")
+        valori.append(sezione)
+    if solo_in_vigore and "validita" in col_fondo:
+        dove.append("validita = 'in_vigore'")
+    if comune:
+        nomi = _nomi_comune(con, t["comune"])
+        testo = str(comune).strip()
+        numeri = [k for k, v in nomi.items()
+                  if v and v.lower() == testo.lower()] or [testo]
+        segnaposti = ",".join("?" for _ in numeri)
+        # CCC di IdentAN: tutto quello che sta fra "TI" e le due cifre finali.
+        dove.append("substr(identan, 3, length(identan) - 4) IN (%s)" % segnaposti)
+        valori += [str(n) for n in numeri]
+
+    if not dove:
+        # Criterio dato ma nessuna clausola costruita: succede quando si cerca
+        # per EGRID e la colonna egris_egrid in questi dati non c'e'. Non e'
+        # "non trovato", e' "qui non si puo' cercare cosi'".
+        return Risultati(problema=(
+            "Con i criteri dati non si e' potuta costruire nessuna ricerca su "
+            "questi dati: se hai cercato per EGRID, questo GeoPackage non "
+            "porta la colonna egris_egrid."))
+
+    sql = ('SELECT T_Id, identan, numero, %s, %s, %s, %s, %s FROM "%s" WHERE %s '
+           'ORDER BY identan, numero LIMIT ?'
+           % ("egris_egrid" if "egris_egrid" in col_fondo else "NULL",
+              "validita" if "validita" in col_fondo else "NULL",
+              "integralita" if "integralita" in col_fondo else "NULL",
+              "genere" if "genere" in col_fondo else "NULL",
+              "superficie_totale" if "superficie_totale" in col_fondo else "NULL",
+              t["fondo"], " AND ".join(dove)))
+    righe = con.execute(sql, valori + [int(limite)]).fetchall()
+    if not righe:
+        # QUESTO SI' E' UN "non c'e'": la ricerca e' stata fatta davvero e non
+        # ha trovato niente. Nessun problema da segnalare.
+        return Risultati()
+
+    nomi = _nomi_comune(con, t["comune"])
+    nomi_sez = _nomi_sezione(con, t.get("localita"))
+    ids = [r[0] for r in righe]
+    estensioni, quante, contorni = _estensioni_parti(con, t["parti"], ids)
+    mancanti = [i for i in ids if i not in estensioni]
+    ripiego = _estensioni_posfondo(con, t["posfondo"], mancanti)
+
+    fuori = []
+    for (tid, identan, num, egr, val, integ, gen, sup) in righe:
+        est = estensioni.get(tid)
+        origine = "geometria" if est else None
+        if est is None:
+            est = ripiego.get(tid)
+            origine = "posizione del numero" if est else None
+        centro = None
+        if est:
+            centro = ((est[0] + est[2]) / 2.0, (est[1] + est[3]) / 2.0)
+        cnum = comune_di(identan)
+        fuori.append(FondoTrovato(
+            identan=identan, numero=num, sezione=sezione_di(identan),
+            sezione_nome=nomi_sez.get(str(identan).strip() if identan else ""),
+            comune_nr=cnum, comune=nomi.get(cnum), egrid=egr, validita=val,
+            integralita=integ, genere=gen, superficie=sup,
+            extent=est, centro=centro, origine_geometria=origine,
+            n_parti=quante.get(tid, 0), contorno=contorni.get(tid) or []))
+    return Risultati(fuori)
+
+
+def _estensioni_parti(con, parti, ids):
+    """Estensione di ogni fondo come UNIONE delle sue parti: un fondo puo'
+    essere fatto di piu' Bene_immobile/DPSSP/Miniera, e prendere solo il
+    primo darebbe un'estensione che non contiene il resto."""
+    per_id, quante, contorni = {}, {}, {}
+    if not ids:
+        return per_id, quante, contorni
+    segnaposti = ",".join("?" for _ in ids)
+    for tabella, riferimento in parti:
+        sql = ('SELECT "%s", geometria FROM "%s" WHERE "%s" IN (%s)'
+               % (riferimento, tabella, riferimento, segnaposti))
+        for tid, blob in con.execute(sql, ids):
+            # Il conteggio delle parti viene PRIMA del ripiego sull'envelope:
+            # una parte senza envelope resta una parte, e saltarla col
+            # continue faceva tornare un numero di parti piu' basso del vero.
+            quante[tid] = quante.get(tid, 0) + 1
+            est = _envelope(blob)
+            if not est:
                 continue
-            if misura1 == misura2 and misura1 > 0:
-                return percorso
-        provvisorio = provvisorio or in_corso or None
-        time.sleep(0.5)
-    return None
+            per_id[tid] = _unione([per_id.get(tid), est])
+            # I vertici servono solo a sapere se il fondo ci starebbe GIRANDO
+            # il foglio. Se il WKB e' troncato si resta con il solo envelope,
+            # cioe' con quello che si aveva prima: non e' un errore.
+            punti = _contorno(blob)
+            if punti:
+                contorni.setdefault(tid, []).extend(punti)
+    return per_id, quante, contorni
 
 
-# ---------------------------------------------------------------------------
-# La pagina del fondo dice anche DOVE e' il fondo, e quello serve al plugin:
-# comune e tipo di misura si leggono dalla pagina, non si chiedono all'utente.
-#
-# Nella pagina, sotto il titolo col numero, c'e' una riga fatta cosi':
-#     "2718000  Via ai Monti 15, 6600 Locarno - MO80"
-# cioe': numero, indirizzo, CAP e comune, un trattino, il tipo di misura.
-# Quella riga e' l'unico posto della pagina dove stanno insieme queste cose,
-# ed e' li' che si leggono.
-# ---------------------------------------------------------------------------
-
-# Il tipo di misura sta in fondo alla riga, dopo un trattino: MO80, MO91,
-# MO95... Due lettere e due cifre, e basta cosi' per riconoscerlo.
-import re
-TIPO_MISURA = re.compile(r"\b(MO|MN)\d{2}\b")
-
-# Il comune sta fra la virgola e il trattino: "6600 Locarno - MO80".
-COMUNE_RIGA = re.compile(r",\s*\d{4}\s+([^-]+?)\s*-")
-
-
-def leggi_intestazione(driver):
-    """Le righe di testo in cima alla pagina del fondo, una per una."""
-    try:
-        corpo = driver.find_element(By.TAG_NAME, "body")
-        return [r.strip() for r in corpo.text.splitlines() if r.strip()]
-    except Exception:
-        return []
-
-
-def comune_della_pagina(driver):
-    """Il comune del fondo, letto dalla riga dell'intestazione. None se non
-    si trova: meglio chiedere all'utente che indovinare."""
-    for riga in leggi_intestazione(driver):
-        m = COMUNE_RIGA.search(riga)
-        if m:
-            return m.group(1).strip()
-    return None
-
-
-def tipo_misura_della_pagina(driver):
-    """Il tipo di misura (MO80, MO91, ...), letto dalla riga. None se non
-    c'e': il plugin usera' allora quello impostato a mano."""
-    for riga in leggi_intestazione(driver):
-        m = TIPO_MISURA.search(riga)
-        if m:
-            return m.group(0)
-    return None
-
-
-def numero_comune_della_pagina(driver):
-    """Il numero di comune, se la pagina lo porta. La riga dell'intestazione
-    porta il nome, non il numero; il numero si puo' ricavare dal numero di
-    fondo SOLO per i fondi interi, perche' i primi tre/quattro gruppi di
-    cifre lo contengono - ma la regola esatta cambia fra catasto vecchio e
-    nuovo, e indovinarla e' peggio che non saperla. Quindi: None, e chi
-    chiama decida se chiederlo."""
-    return None
-
-
-# ---------------------------------------------------------------------------
-# Il collegamento con i numeri di IdentAN, quelli della ricerca interna.
-#
-# IdentAN dice: TI-CCC-SS-NNNN-FFFF[-R]. Le CCC sono il numero di comune,
-# le FFFF il fondo. Il fondo di smartgeo, quello a sette-otto cifre, e'
-# CCC + FFFF attaccati: 422 + 8000 = 4228000. Ecco perche' dalla ricerca
-# interna si puo' arrivare alla pagina del fondo senza chiedere niente:
-# il numero si COMPONE, non si cerca.
-# ---------------------------------------------------------------------------
-
-def fondo_di_identan(identan):
-    """Dal numero IdentAN al numero di fondo di smartgeo. None se il numero
-    non ha la forma attesa.
-
-    'TI-422-05-0001-8000' -> '4228000'. Si tengono le cifre del terzo e del
-    quinto gruppo e si attaccano; il resto (tipo, sottotipo, foglio) col
-    fondo non c'entra."""
-    if not identan:
-        return None
-    pezzi = str(identan).strip().split("-")
-    if len(pezzi) < 5:
-        return None
-    comune = solo_cifre(pezzi[1])
-    fondo = solo_cifre(pezzi[4])
-    if not comune or not fondo:
-        return None
-    return comune + fondo
-
-
-def comune_di_identan(identan):
-    """Le CCC di IdentAN: il numero di comune, come stringa."""
-    if not identan:
-        return None
-    pezzi = str(identan).strip().split("-")
-    if len(pezzi) < 2:
-        return None
-    cifre = solo_cifre(pezzi[1])
-    return cifre or None
-
-
-def tipo_di_identan(identan):
-    """Il primo gruppo di IdentAN: TI, PI, N4, N5... Dice CHE COSA e' il
-    numero (un fondo, un immobile, un fabbricato), e serve per non cercare
-    un fondo dove c'e' scritto un fabbricato."""
-    if not identan:
-        return None
-    pezzi = str(identan).strip().split("-")
-    return pezzi[0].strip().upper() if pezzi and pezzi[0].strip() else None
-
-
-# ---------------------------------------------------------------------------
-# Il comune serve per nome, ma l'archivio lavora per NUMERO. La pagina del
-# fondo da' il nome; il numero si prende dalla lista dei comuni che il sito
-# stesso pubblica. Si legge una volta e si tiene: i comuni non cambiano da
-# un click all'altro, e rileggere la lista a ogni fondo e' tempo buttato.
-# ---------------------------------------------------------------------------
-
-# La pagina con l'elenco dei comuni, dentro smartgeo.
-PAGINA_COMUNI = "https://smartgeo.ti.ch/ luoghi/comuni"
-
-# Quanto tenere in tasca la lista prima di rileggerla. Un'ora: abbastanza
-# perche' una sessione di lavoro non la rilegga mai, abbastanza poco perche'
-# un'aggregazione comunale di domani non resti invisibile una settimana.
-DURATA_LISTA_COMUNI = 3600
-
-_lista_comuni = None            # (quando letta, {nome_lower: numero})
-
-
-def lista_comuni(driver, adesso=None):
-    """La mappa nome -> numero dei comuni, letta dal sito.
-
-    Restituisce un dizionario con i nomi minuscoli per chiave: il confronto
-    coi nomi letti dalle pagine non deve fallire per una maiuscola."""
-    global _lista_comuni
-    adesso = adesso if adesso is not None else time.time()
-    if _lista_comuni and adesso - _lista_comuni[0] < DURATA_LISTA_COMUNI:
-        return dict(_lista_comuni[1])
-    apri_pagina(driver, PAGINA_COMUNI)
-    mappa = {}
-    for voce in lista_luoghi(driver):
-        testo = voce.text.strip()
-        cifre = solo_cifre(testo[:8])     # il numero sta in testa alla voce
-        nome = testo[len(testo) - len(testo.lstrip('0123456789 ')):].strip()
-        if cifre and nome:
-            mappa[nome.lower()] = cifre
-    _lista_comuni = (adesso, mappa)
-    return dict(mappa)
-
-
-def numero_comune(driver, nome):
-    """Dal nome del comune al suo numero. None se il nome non e' in lista:
-    meglio chiedere che indovinare."""
-    if not nome:
-        return None
-    return lista_comuni(driver).get(str(nome).strip().lower())
-
-
-# ---------------------------------------------------------------------------
-# Il filtro per tipo di misura, quello che la ricerca interna applica da sola.
-#
-# L'archivio tiene un tipo di misura solo (MO95 per il modello nuovo). Un
-# fondo la cui pagina dichiara un tipo diverso NON va importato: darebbe
-# nell'archivio righe che non parlano con le altre. Il controllo si fa QUI,
-# a monte, leggendo la pagina - non a valle, quando l'ITF e' gia' scaricato.
-# ---------------------------------------------------------------------------
-
-def tipo_compatibile(tipo_letto, tipo_atteso):
-    """Vero se il fondo puo' entrare nell'archivio.
-
-    Il tipo letto in pagina vince su quello atteso SOLO se c'e': quando la
-    pagina non lo dice (None), non si puo' escludere niente, e si lascia
-    passare - sara' l'importazione a lamentarsi se il modello non torna."""
-    if not tipo_letto:
-        return True
-    if not tipo_atteso:
-        return True
-    return tipo_letto.strip().upper() == tipo_atteso.strip().upper()
-
-
-def filtra_per_tipo(driver, offerte, tipo_atteso):
-    """Delle offerte trovate, tiene solo quelle col tipo di misura giusto.
-
-    Apre la pagina di OGNI offerta per leggerne il tipo: costa un giro per
-    proposta, ma e' l'unico posto dove il tipo e' scritto. Le offerte senza
-    pagina (senza url) passano: escluderle per un controllo che non si puo'
-    fare sarebbe peggio."""
-    tenute = []
-    for offerta in offerte:
-        if not offerta.url:
-            tenute.append(offerta)
-            continue
-        apri(driver, offerta.url)
-        letto = tipo_misura_della_pagina(driver)
-        if tipo_compatibile(letto, tipo_atteso):
-            tenute.append(offerta)
-    return tenute
-
-
-# ---------------------------------------------------------------------------
-# Da qui in poi: la RICERCA PER MAPPA, quella del pulsante con la lente sulla
-# mappa. E' la ricerca che l'utente fa disegnando un rettangolo, e torna i
-# fondi che stanno dentro. E' un giro diverso da quello per numero - qui non
-# c'e' casella e non c'e' lista di luoghi - ma le proposte che tornano sono
-# le stesse, e si leggono con le stesse funzioni.
-#
-# Come funziona sul sito: si attiva lo strumento di ricerca per estensione,
-# si trascina il rettangolo sulla mappa, e la pagina mostra l'elenco delle
-# proposte che ci cadono dentro. Col browser guidato dal programma il
-# trascinamento si fa con le coordinate dello schermo: si chiede alla pagina
-# dov'e' la mappa, si calcola il rettangolo dentro di lei, e si muove il
-# puntatore come farebbe la mano.
-# ---------------------------------------------------------------------------
-
-# La mappa nella pagina: e' il quadro grande che la riempie.
-MAPPA = (By.CSS_SELECTOR, "#map, .map, canvas")
-
-# Lo strumento di ricerca per estensione: il pulsante col rettangolo.
-STRUMENTO_RETTANGOLO = (By.XPATH,
-                        "//*[contains(@title, 'estensione') or "
-                        "contains(@title, 'rettangolo') or "
-                        "contains(@aria-label, 'estensione')]")
-
-
-def trova_mappa(driver, timeout=ATTESA_PAGINA):
-    """L'elemento della mappa, appena c'e'."""
-    return WebDriverWait(driver, timeout).until(
-        EC.presence_of_element_located(MAPPA))
-
-
-def attiva_strumento_rettangolo(driver, timeout=ATTESA_PAGINA):
-    """Clicca lo strumento di ricerca per estensione. Falso se non c'e'."""
-    try:
-        strumento = WebDriverWait(driver, timeout).until(
-            EC.element_to_be_clickable(STRUMENTO_RETTANGOLO))
-        strumento.click()
-        return True
-    except Exception:
-        return False
-
-
-def trascina_rettangolo(driver, x1, y1, x2, y2):
-    """Disegna il rettangolo sulla mappa, da (x1,y1) a (x2,y2).
-
-    Le coordinate sono FRAZIONI della mappa, da 0 a 1: (0,0) e' l'angolo in
-    alto a sinistra della mappa, (1,1) quello in basso a destra. Chi chiama
-    ragiona in frazioni e non in pixel, cosi' lo stesso rettangolo vale per
-    qualunque grandezza di finestra."""
-    from selenium.webdriver.common.action_chains import ActionChains
-    mappa = trova_mappa(driver)
-    larghezza = mappa.size["width"]
-    altezza = mappa.size["height"]
-    # Le frazioni diventano pixel DENTRO la mappa, con un margine dai bordi:
-    # trascinare partendo dal bordo esatto puo' prendere la cornice invece
-    # della mappa, e il rettangolo non parte.
-    margine = 4
-    ax = int(margine + x1 * (larghezza - 2 * margine))
-    ay = int(margine + y1 * (altezza - 2 * margine))
-    bx = int(margine + x2 * (larghezza - 2 * margine))
-    by = int(margine + y2 * (altezza - 2 * margine))
-    catena = ActionChains(driver)
-    catena.move_to_element_with_offset(mappa, ax, ay)
-    catena.click_and_hold()
-    # Il trascinamento si fa a passi, non di colpo: la pagina segue il
-    # puntatore, e un salto unico puo' non registrare il movimento.
-    passi = 8
-    for i in range(1, passi + 1):
-        catena.move_to_element_with_offset(
-            mappa,
-            ax + (bx - ax) * i // passi,
-            ay + (by - ay) * i // passi)
-        catena.pause(0.05)
-    catena.release()
-    catena.perform()
-
-
-def cerca_per_rettangolo(driver, x1, y1, x2, y2, pausa=PAUSA_DOPO_CLICK):
-    """Tutto il giro della ricerca per mappa: attiva lo strumento, disegna
-    il rettangolo, legge le proposte che tornano.
-
-    Restituisce la lista delle Offerta. Vuota se lo strumento non c'e' o il
-    rettangolo non prende niente - un rettangolo nel lago e' una risposta
-    vuota, non un errore."""
-    if not attiva_strumento_rettangolo(driver):
-        return []
-    trascina_rettangolo(driver, x1, y1, x2, y2)
-    time.sleep(pausa)
-    # Le proposte arrivano nella stessa forma della lista Fondi.
-    return proposte_nella_lista_fondi(driver)
-
-
-def cerca_per_foglio(driver, identan_foglio, pausa=PAUSA_DOPO_CLICK):
-    """Cerca per FOGLIO: tutti i fondi di un foglio di misura.
-
-    Il foglio e' un numero IdentAN che si ferma al quarto gruppo:
-    TI-CCC-SS-NNNN. Il giro e' quello per numero, ma scrivendo le cifre del
-    foglio la ricerca torna TUTTI i fondi che cominciano cosi' - cioe' tutti
-    i fondi del foglio. E' il modo in cui si prende un foglio intero senza
-    conoscerne i fondi uno per uno."""
-    if not identan_foglio:
-        return []
-    pezzi = str(identan_foglio).strip().split("-")
-    if len(pezzi) < 4:
-        return []
-    # Le cifre da scrivere: comune e foglio attaccati, come il fondo ma
-    # senza la parte del fondo. La lista che torna va presa TUTTA, non solo
-    # la prima proposta.
-    cifre = solo_cifre(pezzi[1]) + solo_cifre(pezzi[3])
-    if len(cifre) < CIFRE_MINIME:
-        return []
-    scrivi_nella_casella(driver, cifre)
-    luoghi = lista_luoghi(driver)
-    for voce in luoghi:
-        if voce.text.strip().lower().startswith("fondi"):
-            try:
-                voce.click()
-            except Exception:
-                return []
-            time.sleep(pausa)
-            return proposte_nella_lista_fondi(driver)
-    return []
+def _estensioni_posfondo(con, posfondo, ids):
+    """Ripiego: il punto di iscrizione del numero. Non e' la geometria del
+    fondo - e' dove si scrive il suo numero - ma dice in che parte del piano
+    si trova."""
+    fuori = {}
+    if not posfondo or not ids:
+        return fuori
+    tabella, riferimento = posfondo
+    segnaposti = ",".join("?" for _ in ids)
+    sql = ('SELECT "%s", pos FROM "%s" WHERE "%s" IN (%s)'
+           % (riferimento, tabella, riferimento, segnaposti))
+    for tid, blob in con.execute(sql, ids):
+        p = _punto(blob)
+        if p:
+            fuori[tid] = (p[0], p[1], p[0], p[1])
+    return fuori
