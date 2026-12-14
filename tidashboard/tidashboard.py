@@ -486,6 +486,11 @@ class DialogScaricaMU(QDialog):
             self._indice = IndiceMuWorker(self._padrone)
             self._indice.fatto.connect(self._indice_pronto)
             self._indice.finished.connect(self._indice.deleteLater)
+            # Il thread e' di proprieta' della finestra principale: anche
+            # lui va iscritto al suo registro, o non sopravvive alla X.
+            registra = getattr(self._padrone, "_registra_worker", None)
+            if callable(registra):
+                registra(self._indice)
             self._indice.start()
 
     # --- elenco --------------------------------------------------------------
@@ -547,6 +552,9 @@ class DialogScaricaMU(QDialog):
         self._scarico.avanzamento.connect(self._avanza)
         self._scarico.fatto.connect(self._scarico_finito)
         self._scarico.finished.connect(self._scarico.deleteLater)
+        registra = getattr(self._padrone, "_registra_worker", None)
+        if callable(registra):
+            registra(self._scarico)
         self._scarico.start()
         self._aggiorna_pulsanti()
         self.btn_chiudi.setText("Annulla")
@@ -754,6 +762,10 @@ class TIDashboardDialog(StiliMixin, QDialog):
         # Righe di console conservate per intero: il filtro nasconde, non
         # butta via. Deve esistere PRIMA di init_ui, che gia' logga.
         self._righe_log = []
+        # Registro dei worker ausiliari (inventario, rilettura DXF, rete MU):
+        # il closeEvent e unload() devono sapere che esistono per non
+        # distruggerli in corsa. Deve esistere prima di init_ui.
+        self._workers_ausiliari = []
         self.init_ui()
         # L'ingombro e' centrato sulla vista corrente: deve seguire pan e zoom,
         # altrimenti resta indietro e mostra un'area che non e' piu' quella
@@ -3021,13 +3033,37 @@ class TIDashboardDialog(StiliMixin, QDialog):
         self.txt_log.clear()
         self._aggiorna_conteggio_log()
 
-    def closeEvent(self, event):
-        """Se un worker Java e' ancora in esecuzione, chiedi conferma prima di
-        chiudere la finestra: il processo figlio (ili2gpkg/av2geobau) NON
-        morirebbe insieme alla dialog e continuerebbe a scrivere sul
-        GPKG/DXF in background, con l'utente convinto che fosse stato
-        interrotto. Su conferma, il processo viene terminato (worker.cancel)
-        e si attende al massimo 3 secondi che il thread finisca."""
+    def _registra_worker(self, worker):
+        """Tieni traccia di un worker ausiliario finche' non finisce.
+
+        Senza questo elenco il closeEvent non saprebbe che esistono: sono
+        parentati a questa finestra (direttamente o tramite _padrone) e la
+        sua distruzione li ucciderebbe in corsa, facendo abortire QGIS."""
+        self._workers_ausiliari.append(worker)
+        worker.finished.connect(lambda: self._dimentica_worker(worker))
+
+    def _dimentica_worker(self, worker):
+        try:
+            self._workers_ausiliari.remove(worker)
+        except (ValueError, RuntimeError, AttributeError):
+            pass
+
+    def _workers_vivi(self):
+        """I worker ausiliari ancora in esecuzione, potando i riferimenti
+        a oggetti C++ gia' distrutti (deleteLater a lavoro finito)."""
+        tenuti = []
+        vivi = []
+        for w in getattr(self, "_workers_ausiliari", []):
+            if not _vivo(w):
+                continue
+            tenuti.append(w)
+            if w.isRunning():
+                vivi.append(w)
+        self._workers_ausiliari = tenuti
+        return vivi
+
+    def _workers_in_corso(self):
+        """JavaWorker piu' gli ausiliari ancora vivi, in una lista sola."""
         worker = getattr(self, "worker", None)  # getattr: i test usano __new__ senza __init__
         # Il wrapper Python puo' sopravvivere all'oggetto C++: da quando il
         # worker si distrugge da solo a lavoro finito (finished -> deleteLater)
@@ -3038,18 +3074,59 @@ class TIDashboardDialog(StiliMixin, QDialog):
         # deleted" in closeEvent.
         if not _vivo(worker):
             worker = None
+        vivi = []
         if worker is not None and worker.isRunning():
+            vivi.append(worker)
+        return vivi + self._workers_vivi()
+
+    def _ferma_workers(self, workers, attesa_ms=3000):
+        """Annulla e aspetta ogni worker. Chi puo' essere interrotto si ferma
+        subito (cancel/annulla), gli altri allo scadere del loro timeout
+        interno: si attende al massimo 'attesa_ms' a testa."""
+        for w in workers:
+            ferma = getattr(w, "cancel", None) or getattr(w, "annulla", None)
+            if callable(ferma):
+                ferma()
+        for w in workers:
+            if _vivo(w):
+                w.wait(attesa_ms)
+
+    def closeEvent(self, event):
+        """Chiedi conferma prima di chiudere se c'e' lavoro in corso.
+
+        Vale per il JavaWorker (ili2gpkg/av2geobau non morirebbero insieme
+        alla dialog e continuerebbero a scrivere sul GPKG/DXF in background)
+        come per i worker ausiliari registrati (inventario, rilettura DXF,
+        rete MU): una sola domanda per tutti, e su conferma si interrompe
+        tutto insieme, e solo allora."""
+        in_corso = self._workers_in_corso()
+        if in_corso:
             reply = QMessageBox.warning(
-                self, "Processo in esecuzione",
-                "Un'operazione e' ancora in corso. Chiudendo la finestra "
-                "verra' interrotta.\nChiudere comunque?",
+                self, "Operazioni in corso",
+                ("C'e' ancora un'operazione in corso. Chiudendo la "
+                 "finestra verra' interrotta.\nChiudere comunque?")
+                if len(in_corso) == 1 else
+                ("Ci sono ancora %d operazioni in corso. Chiudendo la "
+                 "finestra verranno interrotte.\nChiudere comunque?")
+                % len(in_corso),
                 _MB_SI | _MB_NO, _MB_NO)
             if reply != _MB_SI:
                 event.ignore()
                 return
             self.log("⏹️ Interruzione richiesta dall'utente (chiusura finestra)...")
-            worker.cancel()
-            worker.wait(3000)
+            self._ferma_workers(in_corso)
+            ancora = [w for w in in_corso if _vivo(w) and w.isRunning()]
+            if ancora:
+                # Un read bloccato non si ferma per un flag: lo sveglia il
+                # suo timeout interno. Vale per la rete come per una
+                # rilettura DXF impantanata - meglio tenere la finestra
+                # aperta qualche secondo che perdere il processo.
+                QMessageBox.information(
+                    self, "Attendi un momento",
+                    "%d operazioni non si sono ancora fermate: riprova a "
+                    "chiudere fra poco." % len(ancora))
+                event.ignore()
+                return
         # Le impostazioni si salvano alla chiusura, non a ogni battuta:
         # cosi' una sessione interrotta a meta' non lascia in memoria percorsi
         # scritti per sbaglio.
@@ -3184,6 +3261,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
         worker = InventarioWorker(percorso, parent=self)
         worker.fatto.connect(lambda c, t, e, p=percorso: self._mostra_inventario(p, c, t, e))
         worker.finished.connect(worker.deleteLater)
+        self._registra_worker(worker)
         worker.start()
 
     def _mostra_inventario(self, percorso, classi, totale, errore):
@@ -4507,6 +4585,10 @@ class TIDashboardDialog(StiliMixin, QDialog):
                  "%d font, %d simboli"
                  % (esito["n_layer"], esito["n_privati"], esito["n_font"],
                     esito["n_svg"]))
+        if esito.get("symbols_salvata"):
+            self.log("   ♻️ La cartella symbols/ che esisteva gia' non e' "
+                     "stata cancellata: la trovi come %s"
+                     % os.path.basename(esito["symbols_salvata"]))
 
         # E POI SI GUARDA IL FILE SCRITTO, non gli oggetti appena impostati.
         rilievi, _dati = _pubblica.verifica_consegna(cartella)
@@ -5469,6 +5551,7 @@ class TIDashboardDialog(StiliMixin, QDialog):
         worker = VerificaDxfWorker(dxf_path, parent=self)
         worker.fatto.connect(self._rilettura_gdal_finita)
         worker.finished.connect(worker.deleteLater)
+        self._registra_worker(worker)
         worker.start()
 
     def _rilettura_gdal_finita(self, esito, errore):
@@ -5553,6 +5636,22 @@ class TIDashboardPlugin:
         self.actions.append(action)
 
     def unload(self):
+        # La X della finestra NASCONDE soltanto (self.dialog resta vivo e
+        # si riusa): e' QUI che la finestra puo' essere distrutta davvero -
+        # ricaricamento del plugin o uscita da QGIS. Se un worker gira
+        # ancora, distruggerla significa distruggere il suo QThread mentre
+        # corre: "QThread: Destroyed while thread is still running" e giu'
+        # l'intero processo QGIS. Prima di lasciare andare la finestra si
+        # interrompe tutto, senza domande (QGIS sta uscendo comunque).
+        dialogo = getattr(self, "dialog", None)
+        if dialogo is not None and _vivo(dialogo):
+            try:
+                in_corso = dialogo._workers_in_corso()
+                if in_corso:
+                    dialogo._ferma_workers(in_corso, attesa_ms=2000)
+            finally:
+                dialogo.close()
+        self.dialog = None
         for action in self.actions:
             self.iface.removePluginMenu(self.menu_name, action)
             self.iface.removeToolBarIcon(action)

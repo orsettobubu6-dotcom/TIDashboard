@@ -17,7 +17,7 @@ from qgis.core import (QgsApplication, QgsProject, QgsVectorLayer, QgsFeature,
                        QgsSettings,
                        QgsGeometry, QgsPointXY, QgsRectangle, Qgis,
                        QgsVectorFileWriter)
-from qgis.PyQt.QtCore import QDate, Qt
+from qgis.PyQt.QtCore import QDate, Qt, QThread
 from qgis.PyQt.QtWidgets import QMessageBox, QPushButton
 
 # True: servono i widget veri, non la modalita' senza interfaccia.
@@ -3300,6 +3300,117 @@ class InterfacciaSemplice(unittest.TestCase):
                 pulsante.click()
                 self.assertNotEqual(chiusa, gruppo.isCollapsed())
         dlg.hide()
+
+
+
+class TestWorkerAusiliari(unittest.TestCase):
+    """I worker ausiliari (inventario, verifica DXF, download, indice) sono
+    parentati alla finestra: se lei muore mentre girano, Qt distrugge il
+    QThread in corsa e il processo QGIS abortisce. La X nasconde soltanto
+    (la finestra resta viva); la distruzione vera avviene in unload() -
+    ricaricamento del plugin o uscita da QGIS - ed e' li' che i worker
+    vanno fermati."""
+
+    class _ThreadFermabile(QThread):
+        def __init__(self, parent):
+            super().__init__(parent)
+            self.annullato = False
+        def annulla(self):
+            self.annullato = True
+            self.quit()
+
+    def _dialogo_con_worker(self):
+        dlg = TIDashboardDialog()
+        thread = self._ThreadFermabile(dlg)
+        thread.start()
+        dlg._registra_worker(thread)
+        return dlg, thread
+
+    def test_closeEvent_non_chiude_con_worker_in_corsa(self):
+        from qgis.PyQt.QtGui import QCloseEvent
+        dlg, thread = self._dialogo_con_worker()
+        try:
+            self.assertIn(thread, dlg._workers_vivi())
+            evento = QCloseEvent()
+            dlg.closeEvent(evento)
+            # QMessageBox.warning qui e' finta e non risponde "Si'":
+            # la chiusura deve essere rifiutata.
+            self.assertFalse(evento.isAccepted(),
+                             "la finestra si e' chiusa con un worker in corsa")
+        finally:
+            thread.quit()
+            thread.wait(5000)
+
+    def test_worker_finito_esce_dal_registro(self):
+        dlg = TIDashboardDialog()
+        thread = QThread(dlg)
+        dlg._registra_worker(thread)
+        thread.start()
+        thread.quit()
+        self.assertTrue(thread.wait(5000))
+        self.assertEqual(dlg._workers_vivi(), [])
+
+    def test_una_sola_conferma_e_niente_viene_ucciso_prima(self):
+        """Java e ausiliari in corsa insieme: UNA domanda sola, e se la
+        risposta e' "No" nessun worker e' stato toccato."""
+        from qgis.PyQt.QtGui import QCloseEvent
+        dlg, ausiliario = self._dialogo_con_worker()
+        java = self._ThreadFermabile(dlg)
+        java.start()
+        dlg.worker = java
+        domande = []
+        vecchio = cd.QMessageBox.warning
+        cd.QMessageBox.warning = staticmethod(
+            lambda *a, **k: domande.append(a[2]) or None)
+        try:
+            evento = QCloseEvent()
+            dlg.closeEvent(evento)
+            self.assertEqual(len(domande), 1,
+                             "attese una sola domanda, viste %d" % len(domande))
+            self.assertFalse(evento.isAccepted())
+            self.assertFalse(ausiliario.annullato)
+            self.assertFalse(getattr(java, "annullato", False))
+            self.assertTrue(java.isRunning(), "Java ucciso prima della conferma")
+        finally:
+            cd.QMessageBox.warning = vecchio
+            java.quit(); java.wait(5000)
+            ausiliario.quit(); ausiliario.wait(5000)
+
+    def test_confermata_la_chiusura_ferma_tutto(self):
+        from qgis.PyQt.QtGui import QCloseEvent
+        dlg, thread = self._dialogo_con_worker()
+        vecchio = cd.QMessageBox.warning
+        cd.QMessageBox.warning = staticmethod(lambda *a, **k: cd._MB_SI)
+        try:
+            evento = QCloseEvent()
+            dlg.closeEvent(evento)
+            self.assertTrue(thread.annullato)
+            self.assertFalse(thread.isRunning())
+            self.assertTrue(evento.isAccepted())
+        finally:
+            cd.QMessageBox.warning = vecchio
+            thread.quit(); thread.wait(5000)
+
+    def test_unload_ferma_i_worker_e_molla_la_finestra(self):
+        """Il crash vero: ricaricamento del plugin o uscita da QGIS con un
+        worker in corsa. unload deve fermare tutto e mollare il dialogo."""
+        plugin = cd.TIDashboardPlugin.__new__(cd.TIDashboardPlugin)
+        plugin.actions = []
+        plugin.menu_name = "&TIDashboard"
+
+        class _IfaceFinto:
+            def removePluginMenu(self, *a):
+                pass
+            def removeToolBarIcon(self, *a):
+                pass
+        plugin.iface = _IfaceFinto()
+        plugin.toolbar = object()
+        dlg, thread = self._dialogo_con_worker()
+        plugin.dialog = dlg
+        plugin.unload()
+        self.assertTrue(thread.annullato)
+        self.assertFalse(thread.isRunning())
+        self.assertIsNone(plugin.dialog)
 
 
 if __name__ == "__main__":
