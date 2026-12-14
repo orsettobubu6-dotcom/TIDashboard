@@ -36,6 +36,12 @@ class TestMN95(unittest.TestCase):
                       "2718000    1082000"):
             self.assertIsNotNone(C.analizza(testo), testo)
 
+    def test_virgola_decimale_rifiutata(self):
+        """La virgola e' gia' il separatore fra i due numeri: non puo' fare
+        anche da segno decimale senza indovinare. "45,87 8,98" si rifiuta,
+        non si interpreta."""
+        self.assertIsNone(C.analizza("45,87 8,98"))
+
     def test_apostrofi_delle_migliaia(self):
         """In Svizzera i numeri si scrivono cosi': 2'718'000."""
         c = C.analizza("2'718'000 1'082'000")

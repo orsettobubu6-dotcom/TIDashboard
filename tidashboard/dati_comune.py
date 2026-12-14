@@ -42,6 +42,11 @@ def _tabelle(con):
 def _colonne(con, tabella):
     return [r[1].lower() for r in con.execute('PRAGMA table_info("%s")' % tabella)]
 
+try:
+    from .sqlite_uri import uri_sola_lettura
+except ImportError:
+    from sqlite_uri import uri_sola_lettura
+
 
 # La colonna con cui ili2gpkg tiene separati i comuni dentro un archivio.
 COL_DATASET = "t_datasetname"
@@ -88,7 +93,7 @@ def leggi_comuni(percorso_gpkg, comune=None):
     try:
         # Sola lettura: il GeoPackage puo' essere aperto da QGIS nello stesso
         # momento, e questa e' una consultazione, non una modifica.
-        con = sqlite3.connect("file:%s?mode=ro" % str(percorso_gpkg), uri=True)
+        con = sqlite3.connect(uri_sola_lettura(percorso_gpkg), uri=True)
     except sqlite3.Error:
         return []
 
@@ -170,7 +175,7 @@ def leggi_data_validita(percorso_gpkg, comune=None):
     if not percorso_gpkg or not os.path.isfile(str(percorso_gpkg)):
         return ""
     try:
-        con = sqlite3.connect("file:%s?mode=ro" % str(percorso_gpkg), uri=True)
+        con = sqlite3.connect(uri_sola_lettura(percorso_gpkg), uri=True)
     except sqlite3.Error:
         return ""
     massima = ""
