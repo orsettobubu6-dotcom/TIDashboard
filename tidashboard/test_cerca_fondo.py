@@ -616,5 +616,96 @@ class TestContornoCurvo(unittest.TestCase):
         self.assertEqual(C._contorno(b), [(0, 0), (10, 0), (10, 10), (0, 0)])
 
 
+class TestEnvelopeTroncato(unittest.TestCase):
+    """Un blob con l'envelope DICHIARATO nei flag ma troncato nei byte.
+
+    La guardia guardava solo len < 8: unpack_from solleva struct.error, che
+    non e' una sqlite3.Error e usciva da cerca() fino allo slot della
+    finestra - la ricerca moriva senza messaggio. Ora: None, e ripiego."""
+
+    def test_envelope_xy_tronco(self):
+        blob = b"GP" + bytes([0, 0x02]) + struct.pack(">i", 2056) + b"\x00" * 10
+        self.assertIsNone(C._envelope(blob))      # servono 32 byte, ci sono 10
+
+    def test_envelope_con_z_tronco(self):
+        blob = b"GP" + bytes([0, 0x04]) + struct.pack(">i", 2056) + b"\x00" * 20
+        self.assertIsNone(C._envelope(blob))      # codice 2: ne servono 48
+
+    def test_cerca_non_solleva_su_blob_tronco(self):
+        percorso = _gpkg([(1, "TI63201", "1", None, "in_vigore", "bene_immobile")],
+                         parti=[(1, 0, 0, 1, 1)])
+        con = sqlite3.connect(percorso)
+        con.execute("UPDATE beni_immobili_bene_immobile SET geometria=? "
+                    "WHERE T_Id=1",
+                    (b"GP" + bytes([0, 0x02]) + struct.pack(">i", 2056)
+                     + b"\x00" * 5,))
+        con.commit()
+        con.close()
+        trovati = C.cerca(percorso, numero="1")
+        self.assertEqual(len(trovati), 1)
+        self.assertIsNone(trovati[0].extent)      # ripiego: "senza geometria"
+
+
+class TestNomeFileConCaratteriSpeciali(unittest.TestCase):
+    """L'URI "file:...?mode=ro" tratta '%' e '?' come caratteri speciali:
+    senza escaping si apriva un ALTRO file (o nessuno) in silenzio."""
+
+    def _gpkg_con_un_fondo(self, percorso):
+        sorgente = _gpkg([(1, "TI63201", "1", None, "in_vigore",
+                           "bene_immobile")])
+        import shutil
+        shutil.copy(sorgente, percorso)
+
+    def test_cancelletto_nel_nome(self):
+        percorso = os.path.join(tempfile.mkdtemp(), "a#b.gpkg")
+        self._gpkg_con_un_fondo(percorso)
+        trovati = C.cerca(percorso, numero="1")
+        self.assertEqual(len(trovati), 1)
+
+    def test_percentuale_nel_nome(self):
+        cartella = tempfile.mkdtemp()
+        # L'esca: il file che la decodifica %20 aprirebbe al posto nostro.
+        altro = os.path.join(cartella, "a b.gpkg")
+        con = sqlite3.connect(altro)
+        con.execute("CREATE TABLE niente_fondi (x INTEGER)")
+        con.commit()
+        con.close()
+        giusto = os.path.join(cartella, "a%20b.gpkg")
+        self._gpkg_con_un_fondo(giusto)
+        trovati = C.cerca(giusto, numero="1")
+        self.assertEqual(len(trovati), 1,
+                         "ha aperto 'a b.gpkg' invece di 'a%20b.gpkg'")
+
+    @unittest.skipIf(os.name == "nt",
+                     "il '?' non e' ammesso nei nomi di file su Windows")
+    def test_punto_interrogativo_nel_nome(self):
+        cartella = tempfile.mkdtemp()
+        giusto = os.path.join(cartella, "dati?.gpkg")
+        self._gpkg_con_un_fondo(giusto)
+        trovati = C.cerca(giusto, numero="1")
+        self.assertEqual(len(trovati), 1,
+                         "il '?' nel nome troncava il percorso nell'URI")
+
+
+class TestConteggioParti(unittest.TestCase):
+    """Una parte senza envelope resta una parte: il continue saltava anche
+    il conteggio, e il numero di parti mostrato era piu' basso del vero."""
+
+    def test_parte_senza_envelope_conta_lo_stesso(self):
+        percorso = _gpkg([(1, "TI63201", "1", None, "in_vigore",
+                           "bene_immobile")],
+                         parti=[(1, 0, 0, 1, 1)])
+        con = sqlite3.connect(percorso)
+        senza_envelope = (b"GP" + bytes([0, 0x00]) + struct.pack(">i", 2056)
+                          + b"\x00" + struct.pack(">I", 3))
+        con.execute("INSERT INTO beni_immobili_bene_immobile "
+                    "VALUES (?,?,?,?)", (2, senza_envelope, 100, 1))
+        con.commit()
+        con.close()
+        trovati = C.cerca(percorso, numero="1")
+        self.assertEqual(len(trovati), 1)
+        self.assertEqual(trovati[0].n_parti, 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
