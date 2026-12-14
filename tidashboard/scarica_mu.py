@@ -27,7 +27,10 @@
 import hashlib
 import os
 import re
+import urllib.error
+import urllib.request
 import zipfile
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 try:
@@ -46,8 +49,14 @@ URL_CONDIZIONI = ("https://www4.ti.ch/dt/sg/sai/ugeo/temi/geoportale-ticino/"
 # Il portale non e' un servizio a contratto: un'attesa lunga e' un guasto, non
 # una coda. Trenta secondi per l'indice (81 KB), di piu' per gli archivi, che
 # arrivano a 30 MB.
+# Attenzione: il timeout di urlopen e' PER SINGOLA OPERAZIONE bloccante (una
+# connessione, una read), non sul totale - una linea lenta che avanza non lo
+# scatena mai. Prima era 300: un read bloccato su un socket morto teneva la
+# finestra di scaricamento chiusa per cinque minuti senza che "Annulla"
+# potesse farci nulla. Sessanta secondi di silenzio completo sono un guasto
+# vero anche sulla linea peggiore.
 TIMEOUT_INDICE = 30
-TIMEOUT_ARCHIVIO = 300
+TIMEOUT_ARCHIVIO = 60
 
 # Il portale risponde in ISO-8859-1 e lo dichiara: i nomi con accento
 # (Brè, Someo) escono a pezzi se li si legge come UTF-8.
@@ -115,8 +124,29 @@ def leggi_indice(html):
     return comuni
 
 
+class _SoloRedirectHttps(urllib.request.HTTPRedirectHandler):
+    """Segue i redirect, ma non verso destinazioni non HTTPS.
+
+    Il comportamento predefinito di urllib segue qualunque redirect, anche da
+    https:// a http://: su una rete ostile (hotspot, proxy) il canale si
+    degrada in chiaro SENZA che nessuno se ne accorga, e la verifica MD5
+    non protegge perche' il file .md5 viaggia sullo stesso canale. Un
+    redirect verso http:// e' un errore, non una scorciatoia."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlparse(newurl).scheme.lower() != "https":
+            raise urllib.error.HTTPError(
+                req.full_url, code,
+                "redirect verso una destinazione non HTTPS rifiutato: %s"
+                % newurl, headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_SoloRedirectHttps())
+
+
 def _apri(url, timeout):
-    return urlopen(Request(url, headers=_INTESTAZIONE), timeout=timeout)
+    return _OPENER.open(Request(url, headers=_INTESTAZIONE), timeout=timeout)
 
 
 def scarica_indice(apri=None):
@@ -217,11 +247,18 @@ def _md5(percorso):
     return somma.hexdigest().upper()
 
 
+# Quanto puo' espandersi un archivio prima di essere rifiutato. Il piu'
+# grande ITF cantonale e' ~130 MB: oltre DUE GiB non e' un dato della
+# misurazione, e' uno zip che cerca di riempire il disco (zip bomb).
+LIMITE_ESTRAZIONE = 2 * 1024 ** 3
+
+
 def estrai_itf(percorso_zip, cartella, log=None):
     """Estrae l'ITF (e i file che l'accompagnano) e ne controlla l'impronta.
 
     Ritorna il percorso dell'ITF estratto. Solleva ArchivioNonValido se l'ITF
-    non c'e', se un nome di file e' pericoloso o se l'MD5 non torna."""
+    non c'e', se un nome di file e' pericoloso, se l'MD5 non torna o se
+    l'archivio si espande oltre ogni misura ragionevole."""
     with zipfile.ZipFile(percorso_zip) as z:
         membri = [(n, _nome_sicuro(n)) for n in z.namelist()]
         itf = [(n, f) for n, f in membri if f.lower().endswith(".itf")]
@@ -229,14 +266,40 @@ def estrai_itf(percorso_zip, cartella, log=None):
             raise ArchivioNonValido(
                 "nell'archivio non c'e' nessun .itf: %s"
                 % ", ".join(f for _n, f in membri))
-        for nome, foglia in membri:
-            with z.open(nome) as dentro:
-                with open(os.path.join(cartella, foglia), "wb") as fuori:
-                    while True:
-                        pezzo = dentro.read(1024 * 1024)
-                        if not pezzo:
-                            break
-                        fuori.write(pezzo)
+        scritti = []
+        try:
+            estratti = 0
+            for nome, foglia in membri:
+                destinazione = os.path.join(cartella, foglia)
+                if os.path.exists(destinazione) and log:
+                    # Riscaricare un comune sostituisce il file precedente:
+                    # va bene (i dati si aggiornano), ma non in silenzio.
+                    log("   ♻️ %s esisteva gia': sostituito con la versione "
+                        "appena scaricata" % foglia)
+                # In lista PRIMA di scrivere: anche un file lasciato a meta'
+                # da un fallimento va tolto, non solo quelli completati.
+                scritti.append(destinazione)
+                with z.open(nome) as dentro:
+                    with open(destinazione, "wb") as fuori:
+                        while True:
+                            pezzo = dentro.read(1024 * 1024)
+                            if not pezzo:
+                                break
+                            estratti += len(pezzo)
+                            if estratti > LIMITE_ESTRAZIONE:
+                                raise ArchivioNonValido(
+                                    "l'archivio si espande oltre %d GB: non "
+                                    "sembra uno zip del Cantone"
+                                    % (LIMITE_ESTRAZIONE // 1024 ** 3))
+                            fuori.write(pezzo)
+        except BaseException:
+            # Un'estrazione fallita non lascia mezzi file in giro.
+            for percorso in scritti:
+                try:
+                    os.remove(percorso)
+                except OSError:
+                    pass
+            raise
     percorso_itf = os.path.join(cartella, itf[0][1])
     atteso = os.path.join(cartella, itf[0][1] + ".md5")
     if os.path.exists(atteso):
@@ -249,7 +312,9 @@ def estrai_itf(percorso_zip, cartella, log=None):
                 "l'impronta dell'ITF non torna: il Cantone dichiara %s, il file "
                 "scaricato vale %s. Scaricalo di nuovo." % (dichiarato, calcolato))
         if log:
-            log("   🔒 Impronta MD5 verificata: %s" % calcolato)
+            # L'MD5 arriva dallo stesso canale dello zip: prova che il
+            # download e' integro, non che il mittente e' chi dice.
+            log("   🔒 Integrita' del download verificata (MD5): %s" % calcolato)
     elif log:
         log("   ⚠️ L'archivio non porta il file .md5: impronta non verificata")
     return percorso_itf
