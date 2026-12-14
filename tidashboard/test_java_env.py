@@ -126,6 +126,20 @@ class TestSondaVersione(unittest.TestCase):
         self.assertIsNone(v)
         self.assertTrue(righe and "fallita" in righe[0])
 
+    def test_timeout_breve_nella_scrematura(self):
+        """La sonda gira nel thread dell'interfaccia, una volta per
+        candidato: con un timeout lungo, N eseguibili rotti volevano dire
+        N x quel tempo di finestra congelata."""
+        visti = {}
+
+        def esegui(*a, **k):
+            visti.update(k)
+            return _Risposta(stderr='openjdk version "17.0.9"')
+
+        J.sonda_versione("/finto/java", esegui=esegui)
+        self.assertIn("timeout", visti)
+        self.assertLessEqual(visti["timeout"], 2)
+
     def test_output_non_interpretabile_viene_segnalato(self):
         righe = []
         v = J.sonda_versione("/strano/java", log=righe.append,

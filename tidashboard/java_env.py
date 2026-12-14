@@ -62,16 +62,23 @@ def parse_versione(output):
     return (major, minor)
 
 
-def sonda_versione(java_exe, log=None, esegui=None):
+def sonda_versione(java_exe, log=None, esegui=None, timeout=2):
     """Esegue 'java -version' e ne legge la tupla (major, minor).
 
     Ritorna None se l'eseguibile non parte o l'output non e' interpretabile.
     'esegui' e' iniettabile nei test (firma come subprocess.run).
-    """
+
+    Il timeout e' breve di proposito: questa sonda gira nel thread
+    dell'interfaccia, una volta per candidato. Un 'java -version' sano
+    risponde in decimi di secondo; chi resta muto per due secondi e' un
+    eseguibile rotto (stub, condivisione di rete), e con N candidati rotti
+    il timeout era l'unica cosa fra l'utente e Nx5 secondi di finestra
+    congelata."""
     esegui = esegui or subprocess.run
     try:
         result = esegui(
-            [java_exe, "-version"], capture_output=True, text=True, timeout=5,
+            [java_exe, "-version"], capture_output=True, text=True,
+            timeout=timeout,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception as e:
         if log:
