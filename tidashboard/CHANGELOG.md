@@ -1,6 +1,18 @@
 # Diario delle versioni
 
-## 1.4.0 — 15 dicembre 2026 — sperimentale
+## 1.4.1 — 15 dicembre 2026 — sperimentale
+
+Stesso contenuto della 1.4.0, che non è stata pubblicata: la CI del tag
+`v1.4.0` è caduta su `ruff`, che segnalava un `if` annidato da unire (SIM102)
+nella lettura dei nomi dei layer DXF. La correzione è già su `main`; ordine dei
+controlli e limite dei layer sono invariati.
+
+Il tag `v1.4.0` non è stato spostato, come per la 1.3.2: si pubblica con il
+numero successivo invece di cambiare il contenuto di un tag esistente.
+
+Il resto è nella 1.4.0 qui sotto.
+
+## 1.4.0 — 13 dicembre 2026 — non pubblicata (CI rossa su ruff)
 
 - Le sei schede scorrono indipendentemente dalla testata. Prodotto e comune
   restano accessibili anche senza un archivio. I pulsanti seguono il tema Qt.
