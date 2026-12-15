@@ -20,7 +20,7 @@ La prima scansione sul codice di `8d5bf2f` ha restituito 101 segnalazioni di man
 - **Espressioni regolari** — Verificare le prestazioni su input molto lunghi in [cerca_fondo.py](../tidashboard/cerca_fondo.py#L150), [errori_import.py](../tidashboard/errori_import.py#L115) e [pubblica_progetto.py](../tidashboard/pubblica_progetto.py#L748). Le origini sono rispettivamente il testo di ricerca, una riga ITF e l'XML del progetto. Non è stato svolto un collaudo di resistenza al carico.
 - **Impronta dell'ITF** — [scarica_mu.py](../tidashboard/scarica_mu.py#L213) usa MD5 per il riscontro con il file di accompagnamento. Il confronto può rilevare corruzioni accidentali. Non autentica il produttore né garantisce l'integrità contro la sostituzione contemporanea di file e impronta.
 
-## Seconda scansione dopo le correzioni
+## Seconda scansione locale sul codice di `aa77485`
 
 | Metrica | Prima | Dopo |
 |---|---:|---:|
@@ -32,4 +32,4 @@ La prima scansione sul codice di `8d5bf2f` ha restituito 101 segnalazioni di man
 
 Non risultano più la segnalazione S3358 sulla navigazione e le due segnalazioni MD5 sul JAR. Lo spostamento della segnalazione S1871 di quattro righe in `tidashboard.py` segue il cambio di numerazione. Nessuna regola è stata soppressa.
 
-Sono stati eseguiti localmente lo scanner, l'esportazione con le API di SonarQube e le 16 suite PyQGIS e Python (802 prove riuscite, 3 saltate). Il workflow GitHub è stato verificato sintatticamente. Non è stato eseguito su GitHub Actions. Il risultato del gate locale è `OK` con zero condizioni valutate. Non è una certificazione di sicurezza.
+Sono stati eseguiti localmente lo scanner, l'esportazione con le API di SonarQube e le 16 suite PyQGIS e Python (802 prove riuscite, 3 saltate). Questi dati precedono la semplificazione della condizione DXF richiesta da Ruff. I risultati della scansione CI sono disponibili nelle esecuzioni della PR quando il job termina. Il risultato del gate locale è `OK` con zero condizioni valutate. Non è una certificazione di sicurezza.
