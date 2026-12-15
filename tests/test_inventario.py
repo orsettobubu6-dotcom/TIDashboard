@@ -1,3 +1,4 @@
+# AMBIENTE: qgis
 # Test dell'inventario rapido dell'ITF. Eseguire con l'interprete di QGIS:
 #   & "C:\Program Files\QGIS 4.2.0\bin\python-qgis.bat" test_inventario.py
 #

@@ -47,6 +47,7 @@ passo.*
 |---|---|
 | `tidashboard/` | il plugin QGIS — è la cartella che si installa |
 | `av2geobau_src/` | sorgente Java del traduttore DXF, versione adattata al modello ticinese (LGPL 2.1) |
+| `tests/`, `esegui_prove.py` | le suite di test e chi le esegue |
 | `crea_zip_plugin.py` | costruisce lo ZIP installabile e lo verifica |
 | `.github/workflows/` | la CI: test, pacchetto con impronta, pubblicazione |
 
@@ -132,17 +133,22 @@ coincidono, c'è qualcosa da guardare.
 
 ## Prova
 
-I test si eseguono con l'interprete Python di QGIS, non con uno generico:
+Le suite stanno in `tests/`, fuori dal pacchetto che si installa, e si
+eseguono per ambiente:
 
 ```bash
-cd tidashboard && python test_planimetria.py
+python esegui_prove.py puro          # senza QGIS, con un Python qualunque
+python esegui_prove.py qgis          # con l'interprete Python di QGIS
+python esegui_prove.py interfaccia   # con QGIS: costruisce la finestra vera
+python esegui_prove.py --elenca      # chi gira dove
 ```
 
-Dieci suite. Cinque non hanno bisogno di QGIS e girano con un Python
-qualunque — `test_modello`, `test_dati_comune`, `test_cerca_fondo`,
-`test_scarica_mu`, `test_java_env` — le altre cinque servono l'ambiente di
-QGIS: `test_planimetria`, `test_style_logic`, `test_dialog_ui`,
-`test_verifica_dxf`, `test_inventario`.
+Ogni suite dichiara nelle prime righe dove può girare (`# AMBIENTE: puro, qgis`)
+e `esegui_prove.py` le trova da solo: per aggiungerne una basta creare
+`tests/test_<nome>.py` con quella riga. Una suite senza dichiarazione fa
+fallire l'esecuzione, così non può restare fuori dalla CI.
+
+Una suite si può sempre lanciare da sola: `python tests/test_planimetria.py`.
 
 ## Licenza
 

@@ -39,35 +39,22 @@ jobs:
         with:
           python-version: "3.12"
 
+      # LE SUITE NON SONO ELENCATE QUI. Ognuna dichiara in testa dove puo'
+      # girare ("# AMBIENTE: puro, qgis") ed esegui_prove.py le trova: una
+      # suite nuova entra in CI da sola, e una senza dichiarazione fa uscire
+      # rosso questo lavoro invece di restare fuori in silenzio.
       - name: Test senza QGIS
-        run: |
-          set -e
-          python tidashboard/test_modello.py
-          python tidashboard/test_dati_comune.py
-          python tidashboard/test_cerca_fondo.py
-          python tidashboard/test_scarica_mu.py
-          python tidashboard/test_java_env.py
-          python tidashboard/test_coordinate.py
-          python tidashboard/test_archivio.py
-          python tidashboard/test_relazioni.py
-          python tidashboard/test_errori_import.py
-          python tidashboard/test_ordinamento.py
+        run: python esegui_prove.py puro
 
-      - name: ruff sui moduli puliti
+      # TUTTO il repository, non un elenco di moduli puliti: l'arretrato sta
+      # in ruff.toml, file per file e regola per regola, e puo' solo
+      # accorciarsi. La versione e' fissata perche' ogni ruff nuovo porta
+      # regole nuove: senza, la CI diventa rossa da sola in un giorno in cui
+      # nessuno ha toccato il codice.
+      - name: ruff
         run: |
-          pip install ruff
-          # I moduli PULITI, non tutti. Sul resto c'e' un arretrato di 157
-          # rilievi, quasi tutti in tidashboard.py: si smaltisce quando quei
-          # pezzi escono dalla classe, non mescolandolo a un rifacimento.
-          # Ogni modulo che esce entra in questa lista e ci resta.
-          ruff check crea_zip_plugin.py tidashboard/java_env.py tidashboard/test_java_env.py \
-                     tidashboard/pubblica_progetto.py tidashboard/test_pubblica_progetto.py \
-                     tidashboard/archivio.py tidashboard/test_archivio.py \
-                     tidashboard/verifica_dxf.py tidashboard/test_verifica_dxf.py \
-                     tidashboard/applica_etichette.py \
-                     tidashboard/relazioni.py tidashboard/test_relazioni.py \
-                     tidashboard/errori_import.py tidashboard/test_errori_import.py \
-                     tidashboard/test_ordinamento.py
+          pip install ruff==0.17.7
+          ruff check .
 
       - name: metadata
         run: python crea_zip_plugin.py --solo-check-metadata
@@ -115,7 +102,7 @@ jobs:
             -e QT_QPA_PLATFORM=offscreen \
             -e TIDASHBOARD_QGIS_ATTESO=1 \
             qgis/qgis:4.2-trixie \
-            -lc 'rc=0; for t in test_style_logic test_planimetria test_verifica_dxf test_pubblica_progetto test_inventario test_relazioni test_errori_import test_ordinamento test_archivio; do echo "== $t =="; python3 -X faulthandler tidashboard/$t.py || { echo "USCITA $? nella suite $t"; rc=1; }; done; exit $rc' 2>&1 | tee /tmp/qgis.log
+            -lc 'python3 esegui_prove.py qgis' 2>&1 | tee /tmp/qgis.log
           esito=${PIPESTATUS[0]}
           if [ "$esito" -ne 0 ]; then
             echo "::error::test QGIS falliti (uscita $esito)"
@@ -148,7 +135,7 @@ jobs:
         run: |
           docker run --rm --network none --entrypoint python3 \
             -v "$PWD":/src:ro -w /src -e QT_QPA_PLATFORM=offscreen \
-            qgis/qgis:4.2-trixie -X faulthandler tidashboard/test_dialog_ui.py
+            qgis/qgis:4.2-trixie esegui_prove.py interfaccia
 
   # LA RELEASE PARTE IN DUE MODI, e nel secondo il tag lo crea la CI.
   #

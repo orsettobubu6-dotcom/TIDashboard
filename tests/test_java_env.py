@@ -1,3 +1,4 @@
+# AMBIENTE: puro
 # Test della ricerca di Java.
 #
 # NIENTE JAVA VERO, NIENTE DISCO: l'albero delle cartelle e l'esito di

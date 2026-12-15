@@ -1,3 +1,4 @@
+# AMBIENTE: qgis
 # Test del generatore di planimetrie. Eseguire con l'interprete di QGIS:
 #   & "C:\Program Files\QGIS 4.2.0\bin\python-qgis.bat" test_planimetria.py
 #

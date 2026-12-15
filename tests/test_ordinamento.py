@@ -1,3 +1,4 @@
+# AMBIENTE: puro, qgis
 # Prove dei nomi leggibili e del raggruppamento dell'albero dei layer.
 #
 # ordinamento.py non importa QGIS in testa - e non deve: relazioni.py dipende

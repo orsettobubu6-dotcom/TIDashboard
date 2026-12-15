@@ -1,3 +1,4 @@
+# AMBIENTE: puro
 # Test del controllo sul modello dei dati.
 #
 # Il modello sbagliato e' il difetto piu' silenzioso di tutta la catena: il file
