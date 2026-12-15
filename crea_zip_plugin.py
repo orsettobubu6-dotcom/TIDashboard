@@ -322,11 +322,11 @@ with zipfile.ZipFile(ZIP) as z:
     esito = esito and not resti
 
     with z.open("%s/av2geobau/av2geobau_ti.jar" % NOME) as fz:
-        md5_zip = hashlib.md5(fz.read()).hexdigest()
+        sha256_zip = hashlib.sha256(fz.read()).hexdigest()
     with open(os.path.join(SRC, "av2geobau", "av2geobau_ti.jar"), "rb") as fs:
-        md5_src = hashlib.md5(fs.read()).hexdigest()
-    print("jar nello zip = jar corrente:", "SI" if md5_zip == md5_src else "NO <--")
-    esito = esito and md5_zip == md5_src
+        sha256_src = hashlib.sha256(fs.read()).hexdigest()
+    print("jar nello zip = jar corrente:", "SI" if sha256_zip == sha256_src else "NO <--")
+    esito = esito and sha256_zip == sha256_src
 
     print("librerie java: %d   font: %d   simboli SVG: %d"
           % (len([n for n in nomi if "/av2geobau/libs/" in n]),

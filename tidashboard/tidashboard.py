@@ -2123,7 +2123,11 @@ class TIDashboardDialog(StiliMixin, QDialog):
         pezzi = []
         for chiave, titolo, _pagina, _campo in self._passi_percorso():
             fatto, motivo = stato.get(chiave, (False, ""))
-            coda = " ✔" if fatto else (" (%s)" % motivo if motivo else "")
+            coda = ""
+            if fatto:
+                coda = " ✔"
+            elif motivo:
+                coda = " (%s)" % motivo
             pezzi.append("<a href='%s'>%s%s</a>" % (chiave, titolo, coda))
         self.lbl_percorso.setText(" → ".join(pezzi))
 

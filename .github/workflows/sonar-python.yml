@@ -1,0 +1,66 @@
+name: SonarPython
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '**/*.py'
+      - sonar-project.properties
+      - .github/workflows/sonar-python.yml
+      - .github/scripts/sonar-scan.sh
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: SonarQube temporaneo e SonarScanner
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          base=https://repo.maven.apache.org/maven2/org/sonarsource
+          server=25.10.0.114319
+          scanner=8.5.0.16571
+          curl -fsS --retry 3 "$base/sonarqube/sonar-application/$server/sonar-application-$server.zip" -o server.zip
+          curl -fsS --retry 3 "$base/scanner/cli/sonar-scanner-cli/$scanner/sonar-scanner-cli-$scanner.zip" -o scanner.zip
+          echo 'ac702cbc7acea345ad91a5e67f51d9c1dc8c191d57691851ab832d2db30d7326  server.zip' | sha256sum -c -
+          echo '4d0e8b2631974c90427a4085dd6ca8be7e3587de2055a69a96d020941e3a629e  scanner.zip' | sha256sum -c -
+          unzip -q server.zip
+          unzip -q scanner.zip
+          echo "$PWD/sonar-scanner-$scanner/bin" >> "$GITHUB_PATH"
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          cd "sonarqube-$server"
+          cat >> conf/sonar.properties <<'PROPS'
+
+          sonar.web.host=127.0.0.1
+          sonar.web.port=19000
+          sonar.search.host=127.0.0.1
+          sonar.search.port=19001
+          sonar.telemetry.enable=false
+          sonar.updatecenter.activate=false
+          PROPS
+          SONAR_JAVA_PATH="$JAVA_HOME_21_X64/bin/java" bin/linux-x86-64/sonar.sh start
+      - name: Analizza sorgenti e test
+        run: bash .github/scripts/sonar-scan.sh
+      - name: Salva i risultati
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonar-python
+          path: dist/sonar/*.json*
+          if-no-files-found: error
+          retention-days: 7
+      - name: Arresta SonarQube
+        if: always()
+        working-directory: ${{ runner.temp }}
+        run: |
+          for server in sonarqube-*/bin/linux-x86-64/sonar.sh; do
+            if test -x "$server"; then
+              (cd "${server%/bin/*}" && bin/linux-x86-64/sonar.sh stop)
+            fi
+          done

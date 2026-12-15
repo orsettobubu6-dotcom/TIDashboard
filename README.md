@@ -14,6 +14,10 @@ dalle istruzioni federali e produce planimetrie stampabili e file DXF.
 > una validazione dell'autorità competente. Ogni foglio prodotto riporta la
 > dicitura «Riproduzione senza valore legale».
 
+[Rapporto tecnico 1.4.0 e verifiche UX001–UX010](docs/UX001-UX010.md)
+
+[Analisi SonarPython e limiti del controllo automatico](docs/SonarPython.md)
+
 ![La scheda Planimetria](docs/immagini/finestra-planimetria.png)
 
 *La scheda Planimetria: formato, scala fra le otto ammesse dal cap. 1.5.1,
@@ -26,7 +30,7 @@ cap. 1.5.2 con il suo limite di leggibilità.*
 ![La scheda Importazione](docs/immagini/finestra-importazione.png)
 
 *Importazione: il modello INTERLIS è in dotazione, l'ITF si può scaricare
-direttamente dal portale cantonale («Cantone...»), e ogni campo dice se il
+direttamente dal portale cantonale («Scarica dal Cantone…»), e ogni campo dice se il
 percorso è valido prima di far partire qualcosa che dura minuti.*
 
 ![La scheda Conversione DXF](docs/immagini/finestra-dxf.png)

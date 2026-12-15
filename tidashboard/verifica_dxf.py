@@ -436,10 +436,10 @@ def conta_entita(percorso, quanti_layer=LAYER_NEL_CAMPIONE):
                 if codice == "0":
                     conteggio[valore] = conteggio.get(valore, 0) + 1
                     totale += 1
-                elif codice == "8":
-                    if valore and valore not in visti and len(visti) < quanti_layer:
-                        visti.add(valore)
-                        layer.append(valore)
+                elif (codice == "8" and valore and valore not in visti
+                      and len(visti) < quanti_layer):
+                    visti.add(valore)
+                    layer.append(valore)
     except OSError as e:
         return {"_errore": str(e), "_totale": 0, "_layer": []}
     conteggio["_totale"] = totale
