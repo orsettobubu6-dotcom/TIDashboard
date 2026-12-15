@@ -1,3 +1,4 @@
+# AMBIENTE: puro
 # Test della lettura delle coordinate scritte a mano.
 #
 # Niente QGIS: la trasformazione WGS84 e' iniettata. Cosi' si prova la parte

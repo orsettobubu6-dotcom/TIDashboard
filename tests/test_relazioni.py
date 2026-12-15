@@ -1,3 +1,4 @@
+# AMBIENTE: puro, qgis
 # Prove delle relazioni e dei join.
 #
 # DUE GRUPPI. Il primo non importa QGIS: legge chiavi esterne da GeoPackage

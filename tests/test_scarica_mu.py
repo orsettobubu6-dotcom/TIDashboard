@@ -1,3 +1,4 @@
+# AMBIENTE: puro
 # Test dello scaricamento dei dati MU dal portale cantonale.
 #
 # NIENTE RETE: l'indice si legge da un campione salvato e gli archivi si

@@ -1,3 +1,4 @@
+# AMBIENTE: qgis
 # Test della rilettura del DXF con GDAL.
 #
 # I DXF di prova sono minuscoli ma VERI: hanno la tabella LAYER, la sezione

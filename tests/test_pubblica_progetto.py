@@ -1,3 +1,4 @@
+# AMBIENTE: qgis
 # Test della consegna del progetto per QGIS Server.
 #
 # I progetti di prova sono piccoli ma VERI: un GeoPackage scritto davvero, un
@@ -22,7 +23,11 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Le prove stanno in tests/, fuori dal pacchetto che si installa: il plugin e'
+# nella cartella accanto.
+PLUGIN_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          "tidashboard")
+sys.path.insert(0, PLUGIN_DIR)
 
 from qgis.core import (
     QgsApplication,
@@ -50,7 +55,6 @@ _qgs.initQgis()
 import pubblica_progetto as P
 from stili import StiliMixin
 
-PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 SYMBOLS_DIR = os.path.join(PLUGIN_DIR, "symbols")
 
 

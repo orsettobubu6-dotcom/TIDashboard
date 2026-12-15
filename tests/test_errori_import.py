@@ -1,3 +1,4 @@
+# AMBIENTE: puro, qgis
 # Prove dell'analisi degli errori di importazione.
 #
 # Gli ITF di prova sono minuscoli ma VERI nella forma: TABL/OBJE/ETAB come li

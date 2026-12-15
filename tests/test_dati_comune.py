@@ -1,3 +1,4 @@
+# AMBIENTE: puro
 # Test della lettura del comune dai dati INTERLIS. Non serve QGIS:
 #   python test_dati_comune.py
 import os
@@ -6,7 +7,11 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Le prove stanno in tests/, fuori dal pacchetto che si installa: il plugin e'
+# nella cartella accanto.
+PLUGIN_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          "tidashboard")
+sys.path.insert(0, PLUGIN_DIR)
 
 import dati_comune as D
 

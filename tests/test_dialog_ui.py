@@ -1,3 +1,4 @@
+# AMBIENTE: interfaccia
 # Test dell'interfaccia della dialog. Costruisce la finestra vera e ne
 # esercita i controlli: i difetti trovati finora (exec_ al posto di exec,
 # QMessageBox.Yes non piu' esistente) erano tutti invisibili ai test che

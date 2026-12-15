@@ -37,3 +37,36 @@ ignore = [
     # eseguibile guasto, che e' proprio il caso che deve gestire.
     "BLE001",
 ]
+
+# L'ARRETRATO, file per file e regola per regola.
+#
+# La CI controlla TUTTO il repository ("ruff check ."), non un elenco di
+# moduli puliti scritto a mano nel workflow: un file nuovo e' controllato dal
+# primo giorno senza che nessuno debba ricordarsi di aggiungerlo.
+#
+# Qui sotto stanno i 146 rilievi che esistevano quando si e' fatto il cambio,
+# ciascuno legato al suo file. Non e' un permesso generale: in tidashboard.py
+# restano spente le nove regole che gia' violava, tutte le altre valgono
+# anche li'. Questo elenco puo' solo accorciarsi - quando un file viene
+# sistemato la sua riga si toglie, e da quel momento non puo' piu' regredire.
+[lint.per-file-ignores]
+"av2geobau_src/verifica_mtext.py" = ["UP020"]
+"av2geobau_src/verifica_text.py" = ["UP020"]
+"tests/test_cerca_fondo.py" = ["RUF012"]
+"tests/test_dati_comune.py" = ["DTZ001"]
+"tests/test_dialog_ui.py" = ["F401", "I001", "RUF012", "RUF015", "RUF059", "SIM115"]
+"tests/test_modello.py" = ["UP020"]
+"tests/test_planimetria.py" = ["DTZ005", "F401", "I001", "RUF015", "RUF059"]
+"tests/test_scarica_mu.py" = ["RUF012", "UP020", "UP024"]
+"tests/test_style_logic.py" = ["F401", "I001", "RUF012"]
+"tidashboard/cerca_fondo.py" = ["RUF015", "RUF023", "RUF046"]
+"tidashboard/colori.py" = ["I001"]
+"tidashboard/coordinate.py" = ["RUF023"]
+"tidashboard/dati_comune.py" = ["DTZ006", "S112"]
+"tidashboard/inventario.py" = ["UP032"]
+"tidashboard/modello.py" = ["FURB167"]
+"tidashboard/planimetria.py" = ["DTZ005", "F841", "I001", "RUF046", "S112"]
+"tidashboard/scarica_mu.py" = ["F401", "FURB167", "FURB188", "RUF023", "SIM117"]
+"tidashboard/simbologia.py" = ["F401", "I001", "RUF010"]
+"tidashboard/stili.py" = ["F401", "I001", "RUF100"]
+"tidashboard/tidashboard.py" = ["DTZ005", "F401", "F541", "I001", "RUF010", "RUF046", "RUF100", "SIM102", "SIM114"]

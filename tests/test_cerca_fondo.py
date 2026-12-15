@@ -1,3 +1,4 @@
+# AMBIENTE: puro
 # Test della ricerca di un fondo. Non serve QGIS: cerca_fondo.py legge il
 # GeoPackage come file SQLite, quindi i dati di prova si costruiscono qui.
 #   & "C:\Program Files\QGIS 4.2.0\bin\python-qgis.bat" test_cerca_fondo.py
