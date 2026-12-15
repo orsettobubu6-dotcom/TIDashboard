@@ -7,8 +7,10 @@
 #
 #   interfaccia - widget reali Qt6, senza display
 #
-# Un tag vX.Y.Z pubblica GitHub Release con lo zip della CI, non uno
-# costruito a mano. version= in metadata.txt deve coincidere col tag.
+# La GitHub Release porta lo zip della CI, non uno costruito a mano. Parte
+# da un tag vX.Y.Z spinto a mano (version= in metadata.txt deve coincidere)
+# oppure da sola su main, quando quella versione non e' ancora pubblicata:
+# vedi il job release in fondo.
 #
 # PERCHE' IL PACCHETTO SI COSTRUISCE QUI E NON A MANO: chi scarica da GitHub
 # con "Code -> Download ZIP" ottiene TIDashboard-main.zip, che ha una cartella
@@ -148,8 +150,23 @@ jobs:
             -v "$PWD":/src:ro -w /src -e QT_QPA_PLATFORM=offscreen \
             qgis/qgis:4.2-trixie -X faulthandler tidashboard/test_dialog_ui.py
 
+  # LA RELEASE PARTE IN DUE MODI, e nel secondo il tag lo crea la CI.
+  #
+  #   tag vX.Y.Z spinto a mano  - come sempre: deve coincidere con metadata.txt
+  #   push su main              - se per la versione di metadata.txt non esiste
+  #                               ne' una release ne' un tag, si pubblica da
+  #                               questo commit e il tag nasce qui
+  #
+  # PERCHE' IL SECONDO. La 1.4.0 non e' mai uscita: il tag e' stato spinto
+  # insieme al commit, la CI su quel commit era rossa, e un tag bruciato si
+  # rimedia solo spostandolo a forza. Qui il tag nasce DOPO i quattro lavori
+  # verdi, sul commit che li ha passati: l'ordine sbagliato non si puo' piu'
+  # fare. Per pubblicare basta alzare version= in metadata.txt e unire su main.
+  #
+  # Un tag creato con il GITHUB_TOKEN non fa ripartire la CI: niente doppia
+  # pubblicazione.
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
     needs: [python-puro, pacchetto, qgis, interfaccia]
     runs-on: ubuntu-latest
     permissions:
@@ -162,12 +179,11 @@ jobs:
           name: plugin-zip
           path: dist
 
-      - name: Il tag deve coincidere con metadata.txt
-        run: |
-          TAG="${GITHUB_REF_NAME#v}"
-          META=$(sed -n 's/^version=//p' tidashboard/metadata.txt | tr -d '[:space:]')
-          echo "tag=$TAG metadata=$META"
-          test "$TAG" = "$META"
+      - name: Quale versione, e se va pubblicata
+        id: versione
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/decidi-release.sh
 
       # UN NOME CHE NON CAMBIA MAI, accanto a quello con la versione. Serve a
       # un solo scopo: dare al README un indirizzo che resti valido dopo ogni
@@ -177,13 +193,18 @@ jobs:
       # plugins.xml indirizza (li' l'indirizzo DEVE essere quello del tag: un
       # "latest" servirebbe un pacchetto diverso da quello dichiarato).
       - name: Copia con nome stabile per il collegamento "ultima versione"
+        if: steps.versione.outputs.pubblica == 'si'
+        env:
+          VERSIONE: ${{ steps.versione.outputs.versione }}
         run: |
-          TAG="${GITHUB_REF_NAME#v}"
-          cp "dist/tidashboard_${TAG}.zip" dist/tidashboard.zip
+          cp "dist/tidashboard_${VERSIONE}.zip" dist/tidashboard.zip
           (cd dist && sha256sum tidashboard.zip > tidashboard.zip.sha256)
           ls -l dist
 
       - uses: softprops/action-gh-release@v2
+        if: steps.versione.outputs.pubblica == 'si'
         with:
+          tag_name: v${{ steps.versione.outputs.versione }}
+          target_commitish: ${{ github.sha }}
           files: dist/*
           generate_release_notes: true
