@@ -1,6 +1,6 @@
 # Diario delle versioni
 
-## 1.4.0 · In revisione
+## 1.4.0 — 15 dicembre 2026 — sperimentale
 
 - Le sei schede scorrono indipendentemente dalla testata. Prodotto e comune
   restano accessibili anche senza un archivio. I pulsanti seguono il tema Qt.
