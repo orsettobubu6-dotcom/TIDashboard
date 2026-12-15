@@ -11,6 +11,8 @@
   il layout PB-MU dalla cartella per QGIS Server.
 - Al primo avvio l'eliminazione resta disabilitata senza archivio.
   Le etichette proteggono dal markup i nomi e le diagnosi provenienti dai dati.
+- Analisi SonarPython separata in CI e confronto SHA-256 del JAR incluso
+  nello ZIP con quello sorgente.
 - Dieci nuove prove Qt e un controllo offscreen dedicato nella CI.
 
 ### Modifiche precedenti già presenti su main

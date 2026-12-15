@@ -16,6 +16,8 @@ dalle istruzioni federali e produce planimetrie stampabili e file DXF.
 
 [Rapporto tecnico 1.4.0 e verifiche UX001–UX010](docs/UX001-UX010.md)
 
+[Analisi SonarPython e limiti del controllo automatico](docs/SonarPython.md)
+
 ![La scheda Planimetria](docs/immagini/finestra-planimetria.png)
 
 *La scheda Planimetria: formato, scala fra le otto ammesse dal cap. 1.5.1,
